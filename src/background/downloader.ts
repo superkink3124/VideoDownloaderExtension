@@ -61,6 +61,7 @@ export interface DownloadCoordinatorDeps {
   offscreen?: OffscreenApiLike;
   downloads?: DownloadsApiLike;
   generateJobId?: () => string;
+  directProgressPollMs?: number;
 }
 
 const ACTIVE_PREVIEW_RULES_STORAGE_KEY = 'active_preview_rules';
@@ -120,6 +121,22 @@ function extractExtensionFromFilename(filename: string, fallback = 'mp4'): strin
   return match?.[1]?.toLowerCase() ?? fallback;
 }
 
+const DEFAULT_DIRECT_PROGRESS_POLL_MS = 400;
+const BYTES_PER_MB = 1024 * 1024;
+
+function formatProgressDetail(bytesReceived: number, totalBytes: number): string {
+  const safeReceived =
+    typeof bytesReceived === 'number' && Number.isFinite(bytesReceived) && bytesReceived > 0
+      ? bytesReceived
+      : 0;
+  const receivedMb = (safeReceived / BYTES_PER_MB).toFixed(1);
+  if (typeof totalBytes === 'number' && Number.isFinite(totalBytes) && totalBytes > 0) {
+    const totalMb = (totalBytes / BYTES_PER_MB).toFixed(1);
+    return `${receivedMb} / ${totalMb} MB`;
+  }
+  return `${receivedMb} MB`;
+}
+
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -137,6 +154,7 @@ export class DownloadCoordinator {
   private readonly offscreenOverride?: OffscreenApiLike;
   private readonly downloadsOverride?: DownloadsApiLike;
   private readonly generateJobId: () => string;
+  private readonly directProgressPollMs: number;
 
   private readonly jobMutex = new KeyedMutex();
   private readonly jobHeaders = new Map<string, { referer?: string; origin?: string }>();
@@ -151,6 +169,9 @@ export class DownloadCoordinator {
   private activeInspections = 0;
   private pendingStreamStarts = 0;
   private pendingDownloadCreations = 0;
+  private directPollTimer: ReturnType<typeof setInterval> | null = null;
+  private isDirectSyncing = false;
+  private disposed = false;
 
   constructor(deps: DownloadCoordinatorDeps) {
     this.tabState = deps.tabState;
@@ -161,6 +182,12 @@ export class DownloadCoordinator {
     this.offscreenOverride = deps.offscreen;
     this.downloadsOverride = deps.downloads;
     this.generateJobId = deps.generateJobId ?? (() => crypto.randomUUID());
+    this.directProgressPollMs =
+      deps.directProgressPollMs !== undefined &&
+      Number.isFinite(deps.directProgressPollMs) &&
+      deps.directProgressPollMs > 0
+        ? deps.directProgressPollMs
+        : DEFAULT_DIRECT_PROGRESS_POLL_MS;
   }
 
   private get storage(): SessionStorageLike {
@@ -175,8 +202,186 @@ export class DownloadCoordinator {
     return this.offscreenOverride ?? chrome.offscreen;
   }
 
+  private getDownloadsApi(): DownloadsApiLike {
+    if (this.downloadsOverride) {
+      return this.downloadsOverride;
+    }
+    return {
+      download: chrome.downloads.download.bind(chrome.downloads),
+      cancel: chrome.downloads.cancel?.bind(chrome.downloads),
+      search: chrome.downloads.search?.bind(chrome.downloads),
+    };
+  }
+
   private get downloads(): DownloadsApiLike {
-    return this.downloadsOverride ?? chrome.downloads;
+    return this.getDownloadsApi();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopDirectPollTimer();
+  }
+
+  private isDirectPollCandidate(job: ActiveDownloadJob): boolean {
+    if (job.downloadId === undefined || job.status !== 'downloading') {
+      return false;
+    }
+    if (this.blobJobIds.has(job.jobId)) {
+      return false;
+    }
+    if (job.detail === 'Saving...' || job.detail === 'Saving file...') {
+      return false;
+    }
+    return true;
+  }
+
+  private startDirectPollTimer(): void {
+    if (
+      this.disposed ||
+      this.directPollTimer !== null ||
+      typeof this.downloads.search !== 'function'
+    ) {
+      return;
+    }
+    this.directPollTimer = setInterval(() => {
+      if (!this.isDirectSyncing) {
+        void this.syncDirectDownloadProgress();
+      }
+    }, this.directProgressPollMs);
+  }
+
+  private stopDirectPollTimer(): void {
+    if (this.directPollTimer !== null) {
+      clearInterval(this.directPollTimer);
+      this.directPollTimer = null;
+    }
+  }
+
+  private async stopDirectPollTimerIfIdle(): Promise<void> {
+    if (this.directPollTimer === null) {
+      return;
+    }
+    const activeJobs = await this.jobState.getAllActiveJobs();
+    if (!activeJobs.some((job) => this.isDirectPollCandidate(job))) {
+      this.stopDirectPollTimer();
+    }
+  }
+
+  async syncDirectDownloadProgress(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
+    const search = this.downloads.search;
+    if (typeof search !== 'function') {
+      return;
+    }
+
+    await this.jobMutex.run('direct-poll', async () => {
+      if (this.disposed) {
+        return;
+      }
+      this.isDirectSyncing = true;
+      try {
+        const allJobs = await this.jobState.getAllActiveJobs();
+        const candidates = allJobs.filter((job) => this.isDirectPollCandidate(job));
+        if (candidates.length === 0) {
+          this.stopDirectPollTimer();
+          return;
+        }
+
+        let activeDirectRemaining = 0;
+
+        for (const job of candidates) {
+          if (this.disposed || job.downloadId === undefined) {
+            continue;
+          }
+
+          if (!this.directJobIds.has(job.jobId)) {
+            const mediaItem = await this.findMediaItem(job.tabId, job.itemId);
+            if (mediaItem && (mediaItem.kind === 'hls' || mediaItem.kind === 'dash')) {
+              this.blobJobIds.add(job.jobId);
+              continue;
+            }
+            if (mediaItem?.kind === 'direct') {
+              this.directJobIds.add(job.jobId);
+            }
+          }
+
+          let results: chrome.downloads.DownloadItem[];
+          try {
+            results = await search({ id: job.downloadId });
+          } catch {
+            activeDirectRemaining += 1;
+            continue;
+          }
+
+          const item = results[0];
+          if (!item) {
+            activeDirectRemaining += 1;
+            continue;
+          }
+
+          if (!this.directJobIds.has(job.jobId)) {
+            if (item.url?.startsWith('blob:')) {
+              this.blobJobIds.add(job.jobId);
+              continue;
+            }
+            this.directJobIds.add(job.jobId);
+          }
+
+          if (item.state === 'complete' || item.state === 'interrupted') {
+            await this.handleDownloadChanged({
+              id: item.id,
+              state: { current: item.state },
+              ...(item.error ? { error: { current: item.error } } : {}),
+            });
+            continue;
+          }
+
+          if (item.state === 'in_progress') {
+            activeDirectRemaining += 1;
+            await this.jobMutex.run(`job:${job.jobId}`, async () => {
+              const currentJob = await this.jobState.getJob(job.jobId);
+              if (!currentJob || currentJob.status !== 'downloading') {
+                return;
+              }
+              const received =
+                typeof item.bytesReceived === 'number' && Number.isFinite(item.bytesReceived)
+                  ? Math.max(0, item.bytesReceived)
+                  : 0;
+              const percent =
+                typeof item.totalBytes === 'number' &&
+                Number.isFinite(item.totalBytes) &&
+                item.totalBytes > 0
+                  ? Math.min(99, Math.max(0, Math.round((received / item.totalBytes) * 100)))
+                  : currentJob.percent;
+              const detail = formatProgressDetail(received, item.totalBytes);
+              if (percent !== currentJob.percent || detail !== currentJob.detail) {
+                currentJob.percent = percent;
+                currentJob.detail = detail;
+                await this.jobState.saveJob(currentJob);
+                this.broadcastProgress({
+                  jobId: currentJob.jobId,
+                  itemId: currentJob.itemId,
+                  tabId: currentJob.tabId,
+                  status: 'downloading',
+                  percent,
+                  detail,
+                });
+              }
+            });
+          } else {
+            activeDirectRemaining += 1;
+          }
+        }
+
+        if (activeDirectRemaining === 0) {
+          await this.stopDirectPollTimerIfIdle();
+        }
+      } finally {
+        this.isDirectSyncing = false;
+      }
+    });
   }
 
   private async safeSendMessage(message: RuntimeMessage): Promise<unknown> {
@@ -476,6 +681,9 @@ export class DownloadCoordinator {
         status: 'downloading',
         percent: 0,
       });
+      if (this.directJobIds.has(job.jobId)) {
+        this.startDirectPollTimer();
+      }
     }
 
     return job;
@@ -752,6 +960,7 @@ export class DownloadCoordinator {
       await this.headerRules.releaseRuleIds(job.ruleIds).catch(() => undefined);
       this.cleanupJobMaps(jobId);
       await this.jobState.deleteJob(jobId);
+      await this.stopDirectPollTimerIfIdle();
 
       this.broadcastProgress({
         jobId,
@@ -795,6 +1004,7 @@ export class DownloadCoordinator {
       await this.headerRules.releaseRuleIds(job.ruleIds).catch(() => undefined);
       this.cleanupJobMaps(jobId);
       await this.jobState.deleteJob(jobId);
+      await this.stopDirectPollTimerIfIdle();
 
       this.broadcastProgress({
         jobId,
@@ -853,6 +1063,7 @@ export class DownloadCoordinator {
         .catch(() => undefined);
       this.cleanupJobMaps(currentJob.jobId);
       await this.jobState.deleteJob(currentJob.jobId);
+      await this.stopDirectPollTimerIfIdle();
 
       const errorReason = delta.error?.current;
       const isCancelled = errorReason === 'USER_CANCELED';
@@ -1043,6 +1254,14 @@ export class DownloadCoordinator {
   }
 
   async getTabJobs(tabId: number): Promise<ActiveDownloadJob[]> {
+    if (typeof this.downloads.search === 'function') {
+      await this.syncDirectDownloadProgress();
+      const jobs = await this.jobState.getTabJobs(tabId);
+      if (jobs.some((job) => this.isDirectPollCandidate(job))) {
+        this.startDirectPollTimer();
+      }
+      return jobs;
+    }
     return this.jobState.getTabJobs(tabId);
   }
 }

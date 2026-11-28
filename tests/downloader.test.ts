@@ -80,7 +80,16 @@ function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
   };
 }
 
-function makeHarness(opts: { hasOffscreenInitially?: boolean; omitGetContexts?: boolean } = {}) {
+function makeHarness(
+  opts: {
+    hasOffscreenInitially?: boolean;
+    omitGetContexts?: boolean;
+    search?: (
+      query: chrome.downloads.DownloadQuery,
+    ) => Promise<chrome.downloads.DownloadItem[]>;
+    directProgressPollMs?: number;
+  } = {},
+) {
   const session = createSessionStorageMock();
   const dnr = createDnrMock();
   const action = { setBadgeText: vi.fn(async () => undefined) };
@@ -159,7 +168,11 @@ function makeHarness(opts: { hasOffscreenInitially?: boolean; omitGetContexts?: 
     downloads: {
       download,
       cancel,
+      ...(opts.search ? { search: opts.search } : {}),
     },
+    ...(opts.directProgressPollMs !== undefined
+      ? { directProgressPollMs: opts.directProgressPollMs }
+      : {}),
     generateJobId: () => {
       nextJobSeq += 1;
       return `job-${nextJobSeq}`;
@@ -1136,6 +1149,273 @@ describe('DownloadCoordinator', () => {
     expect(started.ruleIds).toHaveLength(1);
     expect(h.dnr.getActiveRules()).toHaveLength(0);
     expect(h.session.data.get('active_preview_rules')).toBeUndefined();
+  });
+
+  it('polls live progress via downloads.search for direct downloads, deduplicates unchanged ticks, and stops polling on complete', async () => {
+    vi.useFakeTimers();
+    let h: ReturnType<typeof makeHarness> | undefined;
+    try {
+      const search = vi.fn(async () => [
+        {
+          id: 101,
+          state: 'in_progress',
+          bytesReceived: 15_728_640,
+          totalBytes: 31_457_280,
+          url: 'https://cdn.example.com/movie.mp4',
+        } as chrome.downloads.DownloadItem,
+      ]);
+
+      h = makeHarness({ search, directProgressPollMs: 400 });
+      await h.tabState.addMediaItems(50, [
+        makeItem({
+          id: 'direct-poll-1',
+          tabId: 50,
+          url: 'https://cdn.example.com/movie.mp4',
+          kind: 'direct',
+          extension: 'mp4',
+        }),
+      ]);
+
+      const job = await h.coordinator.startDownload(50, 'direct-poll-1');
+      expect(job.downloadId).toBe(101);
+      expect(search).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(search).toHaveBeenCalledWith({ id: 101 });
+      expect(search).toHaveBeenCalledTimes(1);
+
+      const progressMessagesAfterTick1 = h.sentMessages.filter(
+        (m) => m.type === 'DOWNLOAD_PROGRESS' && m.progress.jobId === job.jobId,
+      );
+      expect(progressMessagesAfterTick1).toContainEqual({
+        type: 'DOWNLOAD_PROGRESS',
+        target: 'popup',
+        progress: {
+          jobId: job.jobId,
+          itemId: 'direct-poll-1',
+          tabId: 50,
+          status: 'downloading',
+          percent: 50,
+          detail: '15.0 / 30.0 MB',
+        },
+      });
+      expect(await h.jobState.getJob(job.jobId)).toMatchObject({
+        percent: 50,
+        detail: '15.0 / 30.0 MB',
+      });
+
+      // Unchanged bytes on next poll should NOT emit duplicate DOWNLOAD_PROGRESS
+      await vi.advanceTimersByTimeAsync(400);
+      expect(search).toHaveBeenCalledTimes(2);
+      const progressMessagesAfterTick2 = h.sentMessages.filter(
+        (m) => m.type === 'DOWNLOAD_PROGRESS' && m.progress.jobId === job.jobId,
+      );
+      expect(progressMessagesAfterTick2).toHaveLength(progressMessagesAfterTick1.length);
+
+      // Unknown totalBytes falls back to "<received> MB" and preserves percent
+      search.mockResolvedValueOnce([
+        {
+          id: 101,
+          state: 'in_progress',
+          bytesReceived: 13_002_342,
+          totalBytes: -1,
+          url: 'https://cdn.example.com/movie.mp4',
+        } as chrome.downloads.DownloadItem,
+      ]);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(await h.jobState.getJob(job.jobId)).toMatchObject({
+        percent: 50,
+        detail: '12.4 MB',
+      });
+
+      await h.coordinator.handleDownloadChanged({
+        id: 101,
+        state: { previous: 'in_progress', current: 'complete' },
+      });
+
+      const callsAtCompletion = search.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(search).toHaveBeenCalledTimes(callsAtCompletion);
+    } finally {
+      vi.useRealTimers();
+      h?.coordinator.dispose();
+    }
+  });
+
+  it('returns fresh direct download MB and percent immediately from getTabJobs via downloads.search', async () => {
+    vi.useFakeTimers();
+    let h: ReturnType<typeof makeHarness> | undefined;
+    let restartedCoordinator: DownloadCoordinator | undefined;
+    try {
+      const search = vi.fn(async () => [
+        {
+          id: 101,
+          state: 'in_progress',
+          bytesReceived: 15_728_640,
+          totalBytes: 31_457_280,
+          url: 'https://cdn.example.com/live-size.mp4',
+        } as chrome.downloads.DownloadItem,
+      ]);
+
+      h = makeHarness({ search, directProgressPollMs: 400 });
+      await h.tabState.addMediaItems(51, [
+        makeItem({
+          id: 'direct-popup-reopen',
+          tabId: 51,
+          url: 'https://cdn.example.com/live-size.mp4',
+          kind: 'direct',
+          extension: 'mp4',
+        }),
+      ]);
+
+      const job = await h.coordinator.startDownload(51, 'direct-popup-reopen');
+      const jobs = await h.coordinator.getTabJobs(51);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({
+        jobId: job.jobId,
+        percent: 50,
+        detail: '15.0 / 30.0 MB',
+      });
+
+      // Simulated SW restart: persisted direct job with downloadId should also refresh & resume polling
+      h.coordinator.dispose();
+      search.mockResolvedValueOnce([
+        {
+          id: 101,
+          state: 'in_progress',
+          bytesReceived: 23_592_960,
+          totalBytes: 31_457_280,
+          url: 'https://cdn.example.com/live-size.mp4',
+        } as chrome.downloads.DownloadItem,
+      ]);
+
+      restartedCoordinator = new DownloadCoordinator({
+        tabState: h.tabState,
+        jobState: h.jobState,
+        headerRules: h.headerRules,
+        storage: h.session,
+        runtime: {
+          getContexts: h.getContexts,
+          sendMessage: h.sendMessage,
+        },
+        offscreen: {
+          createDocument: h.createDocument,
+          closeDocument: h.closeDocument,
+          hasDocument: h.hasDocument,
+        },
+        downloads: {
+          download: h.download,
+          cancel: h.cancel,
+          search,
+        },
+        directProgressPollMs: 400,
+      });
+
+      const refreshed = await restartedCoordinator.getTabJobs(51);
+      expect(refreshed[0]).toMatchObject({
+        jobId: job.jobId,
+        percent: 75,
+        detail: '22.5 / 30.0 MB',
+      });
+    } finally {
+      vi.useRealTimers();
+      restartedCoordinator?.dispose();
+      h?.coordinator.dispose();
+    }
+  });
+
+  it('triggers handleDownloadChanged cleanup when downloads.search observes complete or interrupted state', async () => {
+    vi.useFakeTimers();
+    let h: ReturnType<typeof makeHarness> | undefined;
+    try {
+      const search = vi.fn(async (query: chrome.downloads.DownloadQuery) => {
+        if (query.id === 101) {
+          return [
+            {
+              id: 101,
+              state: 'complete',
+              bytesReceived: 31_457_280,
+              totalBytes: 31_457_280,
+              url: 'https://cdn.example.com/missed-complete.mp4',
+            } as chrome.downloads.DownloadItem,
+          ];
+        }
+        return [
+          {
+            id: 102,
+            state: 'interrupted',
+            error: 'NETWORK_FAILED',
+            bytesReceived: 1_048_576,
+            totalBytes: 10_485_760,
+            url: 'https://cdn.example.com/missed-err.mp4',
+          } as chrome.downloads.DownloadItem,
+        ];
+      });
+
+      h = makeHarness({ search, directProgressPollMs: 400 });
+      await h.tabState.addMediaItems(52, [
+        makeItem({
+          id: 'direct-missed-complete',
+          tabId: 52,
+          url: 'https://cdn.example.com/missed-complete.mp4',
+          kind: 'direct',
+          extension: 'mp4',
+          referer: 'https://watch.example.com/',
+        }),
+        makeItem({
+          id: 'direct-missed-err',
+          tabId: 52,
+          url: 'https://cdn.example.com/missed-err.mp4',
+          kind: 'direct',
+          extension: 'mp4',
+          referer: 'https://watch.example.com/',
+        }),
+      ]);
+
+      const job1 = await h.coordinator.startDownload(52, 'direct-missed-complete');
+      expect(h.dnr.getActiveRules()).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(h.dnr.getActiveRules()).toHaveLength(0);
+      expect(await h.jobState.getJob(job1.jobId)).toBeUndefined();
+      expect(h.sentMessages).toContainEqual({
+        type: 'DOWNLOAD_PROGRESS',
+        target: 'popup',
+        progress: {
+          jobId: job1.jobId,
+          itemId: 'direct-missed-complete',
+          tabId: 52,
+          status: 'completed',
+          percent: 100,
+        },
+      });
+
+      const callsAfterComplete = search.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(800);
+      expect(search).toHaveBeenCalledTimes(callsAfterComplete);
+
+      const job2 = await h.coordinator.startDownload(52, 'direct-missed-err');
+      expect(h.dnr.getActiveRules()).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(h.dnr.getActiveRules()).toHaveLength(0);
+      expect(await h.jobState.getJob(job2.jobId)).toBeUndefined();
+      expect(h.sentMessages).toContainEqual({
+        type: 'DOWNLOAD_PROGRESS',
+        target: 'popup',
+        progress: {
+          jobId: job2.jobId,
+          itemId: 'direct-missed-err',
+          tabId: 52,
+          status: 'error',
+          percent: 0,
+          error: 'Download interrupted: NETWORK_FAILED',
+        },
+      });
+    } finally {
+      vi.useRealTimers();
+      h?.coordinator.dispose();
+    }
   });
 });
 
