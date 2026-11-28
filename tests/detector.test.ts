@@ -236,6 +236,88 @@ describe('content/detector', () => {
     expect(captureVideoThumbnail(invalidPosterVideo)).toEqual({});
   });
 
+  it('ignores non-image data: poster URLs such as data:text/html,...', () => {
+    const htmlPosterVideo = document.createElement('video');
+    htmlPosterVideo.setAttribute('poster', 'data:text/html,<script>alert(1)</script>');
+    expect(captureVideoThumbnail(htmlPosterVideo)).toEqual({});
+
+    const plainPosterVideo = document.createElement('video');
+    plainPosterVideo.setAttribute('poster', 'data:text/plain,not-an-image');
+    expect(captureVideoThumbnail(plainPosterVideo)).toEqual({});
+
+    const uppercaseImagePoster = document.createElement('video');
+    uppercaseImagePoster.setAttribute('poster', 'DATA:IMAGE/PNG;base64,BBBB');
+    expect(captureVideoThumbnail(uppercaseImagePoster)).toEqual({
+      thumbnailDataUrl: 'data:IMAGE/PNG;base64,BBBB',
+    });
+  });
+
+  it('emits PAGE_PREVIEW_UPDATED for an already-reported video gaining a thumbnail in the same scan that discovers a new entry', () => {
+    const existingVideo = document.createElement('video');
+    existingVideo.setAttribute('src', 'https://cdn.example.com/existing.mp4');
+    document.body.appendChild(existingVideo);
+
+    const detector = startMediaDetector({
+      doc: document,
+      debounceMs: 150,
+      sendMessage: sendMessageMock,
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).toHaveBeenNthCalledWith(1, {
+      type: 'PAGE_MEDIA_FOUND',
+      target: 'background',
+      urls: ['https://cdn.example.com/existing.mp4'],
+      entries: [{ url: 'https://cdn.example.com/existing.mp4' }],
+      title: 'Initial Video Title',
+    });
+
+    Object.defineProperty(existingVideo, 'readyState', { configurable: true, value: 2 });
+    Object.defineProperty(existingVideo, 'videoWidth', { configurable: true, value: 640 });
+    Object.defineProperty(existingVideo, 'videoHeight', { configurable: true, value: 360 });
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage: vi.fn() })),
+      toDataURL: vi.fn(() => 'data:image/jpeg;base64,existingthumb'),
+    } as unknown as HTMLCanvasElement;
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return fakeCanvas;
+      }
+      return origCreateElement(tagName);
+    });
+
+    const newVideo = document.createElement('video');
+    newVideo.setAttribute('src', 'https://cdn.example.com/new.mp4');
+    document.body.appendChild(newVideo);
+
+    detector.rescan();
+
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'PAGE_MEDIA_FOUND',
+      target: 'background',
+      urls: ['https://cdn.example.com/new.mp4'],
+      entries: [{ url: 'https://cdn.example.com/new.mp4' }],
+      pagePreview: { thumbnailDataUrl: 'data:image/jpeg;base64,existingthumb' },
+      title: 'Initial Video Title',
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith({
+      type: 'PAGE_PREVIEW_UPDATED',
+      target: 'background',
+      pagePreview: { thumbnailDataUrl: 'data:image/jpeg;base64,existingthumb' },
+      entries: [
+        {
+          url: 'https://cdn.example.com/existing.mp4',
+          thumbnailDataUrl: 'data:image/jpeg;base64,existingthumb',
+        },
+      ],
+    });
+
+    detector.disconnect();
+  });
+
   it('collectPageMediaSnapshot collects entries and selects pagePreview preferring thumbnailDataUrl and larger dimensions', () => {
     const v1 = document.createElement('video');
     v1.setAttribute('src', 'https://cdn.example.com/small.mp4');

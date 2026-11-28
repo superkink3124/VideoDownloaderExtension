@@ -1071,6 +1071,72 @@ describe('DownloadCoordinator', () => {
     expect(h.dnr.getActiveRules()).toHaveLength(0);
     expect(h.session.data.get('active_preview_rules')).toBeUndefined();
   });
+
+  it('serializes stopAllPreviews behind startPreview when tabState.getTabItems is deferred and leaves zero DNR rules', async () => {
+    const h = makeHarness();
+    const item = makeItem({
+      id: 'deferred-preview',
+      tabId: 33,
+      url: 'https://cdn.example.com/deferred.m3u8',
+      kind: 'hls',
+      extension: 'm3u8',
+      referer: 'https://site.example.com/watch',
+      origin: 'https://site.example.com',
+    });
+    await h.tabState.addMediaItems(33, [item]);
+
+    let releaseGetTabItems!: () => void;
+    const getTabItemsEntered = new Promise<void>((resolve) => {
+      const origGetTabItems = h.tabState.getTabItems.bind(h.tabState);
+      vi.spyOn(h.tabState, 'getTabItems').mockImplementationOnce(async (tabId) => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseGetTabItems = r;
+        });
+        return origGetTabItems(tabId);
+      });
+    });
+
+    const startPromise = h.coordinator.startPreview(33, 'deferred-preview');
+    await getTabItemsEntered;
+
+    const stopAllPromise = h.coordinator.stopAllPreviews();
+    await Promise.resolve();
+    releaseGetTabItems();
+
+    await Promise.all([startPromise, stopAllPromise]);
+
+    expect(h.dnr.getActiveRules()).toHaveLength(0);
+    expect(h.session.data.get('active_preview_rules')).toBeUndefined();
+  });
+
+  it('tolerates null or malformed entries in active_preview_rules during stopAllPreviews', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(34, [
+      makeItem({
+        id: 'valid-preview',
+        tabId: 34,
+        url: 'https://cdn.example.com/valid.mp4',
+        kind: 'direct',
+        extension: 'mp4',
+        referer: 'https://site.example.com/watch',
+      }),
+    ]);
+
+    const started = await h.coordinator.startPreview(34, 'valid-preview');
+    const map = h.session.data.get('active_preview_rules') as Record<string, unknown>;
+    h.session.data.set('active_preview_rules', {
+      ...map,
+      corruptNull: null,
+      corruptPrimitive: 'invalid',
+      corruptMissingIds: { itemUrls: ['https://cdn.example.com/x.mp4'] },
+    });
+
+    await expect(h.coordinator.stopAllPreviews()).resolves.toBeUndefined();
+    expect(started.ruleIds).toHaveLength(1);
+    expect(h.dnr.getActiveRules()).toHaveLength(0);
+    expect(h.session.data.get('active_preview_rules')).toBeUndefined();
+  });
 });
 
 describe('background/index wiring', () => {

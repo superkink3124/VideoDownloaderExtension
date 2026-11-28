@@ -919,4 +919,230 @@ describe('popup UI', () => {
     popup.destroy();
     expect(h.createdPorts[0].disconnect).toHaveBeenCalledTimes(1);
   });
+
+  it('falls through empty or invalid thumbnailDataUrl values to valid fallbacks and sets img.loading lazy', async () => {
+    const h = setupPopupHarness({
+      preview: {
+        thumbnailDataUrl: 'data:image/jpeg;base64,VALIDTABTHUMB',
+        posterUrl: 'https://cdn.example.com/tab-poster.jpg',
+      },
+      items: [
+        makeItem({
+          id: 'vid-empty-thumb',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Empty Thumb',
+          thumbnailDataUrl: '',
+          posterUrl: 'https://cdn.example.com/item-poster-1.jpg',
+          detectedAt: 3000,
+        }),
+        makeItem({
+          id: 'vid-bad-data-thumb',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Bad Data Thumb',
+          thumbnailDataUrl: 'data:text/plain,bad',
+          posterUrl: 'https://cdn.example.com/item-poster-2.jpg',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'vid-uppercase-data',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Uppercase Data Thumb',
+          thumbnailDataUrl: 'DATA:IMAGE/PNG;base64,UPPER',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const emptyThumbImg = h.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-empty-thumb"] .media-thumb img',
+    )!;
+    const badDataThumbImg = h.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-bad-data-thumb"] .media-thumb img',
+    )!;
+    const uppercaseThumbImg = h.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-uppercase-data"] .media-thumb img',
+    )!;
+
+    expect(emptyThumbImg).not.toBeNull();
+    expect(emptyThumbImg.src).toBe('data:image/jpeg;base64,VALIDTABTHUMB');
+    expect(emptyThumbImg.loading).toBe('lazy');
+
+    expect(badDataThumbImg).not.toBeNull();
+    expect(badDataThumbImg.src).toBe('data:image/jpeg;base64,VALIDTABTHUMB');
+    expect(badDataThumbImg.loading).toBe('lazy');
+
+    expect(uppercaseThumbImg).not.toBeNull();
+    expect(uppercaseThumbImg.src).toBe('data:IMAGE/PNG;base64,UPPER');
+    expect(uppercaseThumbImg.loading).toBe('lazy');
+
+    // Without valid tabPreview.thumbnailDataUrl, bad item.thumbnailDataUrl falls through to item.posterUrl and tabPreview.posterUrl
+    const hPosterFallback = setupPopupHarness({
+      preview: {
+        thumbnailDataUrl: 'data:text/html,bad',
+        posterUrl: 'https://cdn.example.com/tab-poster.jpg',
+      },
+      items: [
+        makeItem({
+          id: 'vid-item-poster-fallback',
+          kind: 'direct',
+          extension: 'mp4',
+          thumbnailDataUrl: 'data:text/plain,bad',
+          posterUrl: 'https://cdn.example.com/item-poster.jpg',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'vid-tab-poster-fallback',
+          kind: 'direct',
+          extension: 'mp4',
+          thumbnailDataUrl: '',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(hPosterFallback.root, {
+      chrome: hPosterFallback.chromeMock as unknown as typeof chrome,
+    });
+
+    const itemPosterImg = hPosterFallback.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-item-poster-fallback"] .media-thumb img',
+    )!;
+    const tabPosterImg = hPosterFallback.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-tab-poster-fallback"] .media-thumb img',
+    )!;
+    expect(itemPosterImg.src).toBe('https://cdn.example.com/item-poster.jpg');
+    expect(tabPosterImg.src).toBe('https://cdn.example.com/tab-poster.jpg');
+  });
+
+  it('ignores stale START_PREVIEW failures when superseded by a newer preview request', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'dir-a',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Video A',
+          url: 'https://cdn.example.com/a.mp4',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'dir-b',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Video B',
+          url: 'https://cdn.example.com/b.mp4',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    let resolveFirstStart!: (val: { ok: boolean; error?: string }) => void;
+    let rejectFirstStart!: (err: unknown) => void;
+    let startCallCount = 0;
+    const origSendMessage = h.sendMessage.getMockImplementation()!;
+    h.sendMessage.mockImplementation(async (message: RuntimeMessage) => {
+      if (message.type === 'START_PREVIEW') {
+        startCallCount += 1;
+        if (startCallCount === 1) {
+          h.sentMessages.push(message);
+          return new Promise<any>((res) => {
+            resolveFirstStart = res;
+          });
+        }
+        if (startCallCount === 3) {
+          h.sentMessages.push(message);
+          return new Promise<any>((_res, rej) => {
+            rejectFirstStart = rej;
+          });
+        }
+      }
+      return origSendMessage(message);
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const cardA = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dir-a"]')!;
+    const cardB = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dir-b"]')!;
+
+    cardA.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+    await vi.waitFor(() => expect(resolveFirstStart).toBeTypeOf('function'));
+
+    cardB.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+    await vi.waitFor(() => expect(cardB.querySelector('.preview-panel video')).not.toBeNull());
+
+    resolveFirstStart({ ok: false, error: 'Stale start failure' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(cardA.querySelector('.inline-warning')).toBeNull();
+    expect(cardB.querySelector('.preview-panel video')).not.toBeNull();
+
+    cardB.querySelector<HTMLButtonElement>('button[data-action="close"]')!.click();
+    await vi.waitFor(() => expect(cardB.querySelector('.preview-panel')).toBeNull());
+
+    cardA.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+    await vi.waitFor(() => expect(rejectFirstStart).toBeTypeOf('function'));
+
+    cardB.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+    await vi.waitFor(() => expect(cardB.querySelector('.preview-panel video')).not.toBeNull());
+
+    rejectFirstStart(new Error('Stale network rejection'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(cardA.querySelector('.inline-warning')).toBeNull();
+  });
+
+  it('clears prior inline warning from DOM when FOCUS_PAGE_VIDEO succeeds', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'dash-focus',
+          kind: 'dash',
+          extension: 'mpd',
+          title: 'DASH Focus',
+          url: 'https://cdn.example.com/focus.mpd',
+        }),
+      ],
+      jobs: [],
+    });
+
+    let focusShouldFail = true;
+    const origSendMessage = h.sendMessage.getMockImplementation()!;
+    h.sendMessage.mockImplementation(async (message: RuntimeMessage) => {
+      if (message.type === 'FOCUS_PAGE_VIDEO') {
+        h.sentMessages.push(message);
+        return focusShouldFail
+          ? { ok: true, focused: false }
+          : { ok: true, focused: true };
+      }
+      return origSendMessage(message);
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const dashCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dash-focus"]')!;
+    dashCard.querySelector<HTMLButtonElement>('button[data-action="focus"]')!.click();
+
+    await vi.waitFor(() =>
+      expect(dashCard.querySelector('.inline-warning')?.textContent).toContain(
+        'No matching video element found on the page.',
+      ),
+    );
+
+    focusShouldFail = false;
+    dashCard.querySelector<HTMLButtonElement>('button[data-action="focus"]')!.click();
+
+    await vi.waitFor(() =>
+      expect(dashCard.querySelector('.inline-warning')).toBeNull(),
+    );
+  });
 });

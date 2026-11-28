@@ -28,6 +28,7 @@ export interface HlsLoaderInstance {
   ): void;
   abort?(): void;
   destroy?(): void;
+  context?: any;
   stats?: any;
 }
 
@@ -184,6 +185,8 @@ export function mountVideoPreview(
         callbacks: HlsLoaderCallbacks,
       ): void {
         this.aborted = false;
+        this.superLoadStarted = false;
+        this.context = context;
         this.pendingContext = context;
         this.pendingCallbacks = callbacks;
 
@@ -203,17 +206,26 @@ export function mountVideoPreview(
       }
 
       override abort(): void {
-        this.aborted = true;
-        if (this.superLoadStarted && typeof super.abort === 'function') {
-          super.abort();
+        if (this.superLoadStarted) {
+          this.aborted = true;
+          if (typeof super.abort === 'function') {
+            super.abort();
+          }
           return;
         }
-        if (
-          !this.destroyedLoader &&
-          this.pendingCallbacks?.onAbort &&
-          this.pendingContext
-        ) {
-          this.pendingCallbacks.onAbort(this.stats, this.pendingContext, null);
+        if (this.aborted) {
+          return;
+        }
+        this.aborted = true;
+        if (this.stats) {
+          this.stats.aborted = true;
+        }
+        const cb = this.pendingCallbacks;
+        const ctx = this.pendingContext;
+        this.pendingCallbacks = null;
+        this.pendingContext = null;
+        if (!this.destroyedLoader && cb?.onAbort && ctx) {
+          cb.onAbort(this.stats, ctx, null);
         }
       }
 

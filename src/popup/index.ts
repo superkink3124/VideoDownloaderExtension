@@ -35,7 +35,6 @@ interface CardNodes {
   headerEl: HTMLDivElement;
   thumbEl?: HTMLDivElement;
   renderedThumbSrc?: string;
-  thumbErrored: boolean;
   metaEl: HTMLDivElement;
   titleEl: HTMLDivElement;
   badgesEl: HTMLDivElement;
@@ -198,7 +197,7 @@ function getSafeThumbnailUrl(raw?: string): string | undefined {
   if (!trimmed) {
     return undefined;
   }
-  if (trimmed.startsWith('data:image/')) {
+  if (/^data:image\//i.test(trimmed)) {
     return trimmed;
   }
   try {
@@ -397,7 +396,6 @@ export async function initPopup(
       itemId: item.id,
       card,
       headerEl,
-      thumbErrored: false,
       metaEl,
       titleEl,
       badgesEl,
@@ -413,7 +411,6 @@ export async function initPopup(
         nodes.thumbEl.remove();
         nodes.thumbEl = undefined;
         nodes.renderedThumbSrc = undefined;
-        nodes.thumbErrored = false;
       }
       return;
     }
@@ -425,16 +422,14 @@ export async function initPopup(
       nodes.headerEl.insertBefore(thumbEl, nodes.metaEl);
     }
 
-    const nextThumbSrc = getSafeThumbnailUrl(
-      item.thumbnailDataUrl ??
-        tabPreview?.thumbnailDataUrl ??
-        item.posterUrl ??
-        tabPreview?.posterUrl,
-    );
+    const nextThumbSrc =
+      getSafeThumbnailUrl(item.thumbnailDataUrl) ??
+      getSafeThumbnailUrl(tabPreview?.thumbnailDataUrl) ??
+      getSafeThumbnailUrl(item.posterUrl) ??
+      getSafeThumbnailUrl(tabPreview?.posterUrl);
 
     if (!nextThumbSrc) {
       nodes.renderedThumbSrc = undefined;
-      nodes.thumbErrored = false;
       if (
         nodes.thumbEl.querySelector('img') ||
         !nodes.thumbEl.querySelector('svg')
@@ -449,17 +444,16 @@ export async function initPopup(
     }
 
     nodes.renderedThumbSrc = nextThumbSrc;
-    nodes.thumbErrored = false;
 
     const img = document.createElement('img');
     img.className = 'media-thumb-img';
     img.alt = '';
+    img.loading = 'lazy';
     img.decoding = 'async';
     img.addEventListener('error', () => {
       if (nodes.renderedThumbSrc !== nextThumbSrc) {
         return;
       }
-      nodes.thumbErrored = true;
       nodes.thumbEl?.replaceChildren(createThumbPlaceholderSvg());
     });
     img.src = nextThumbSrc;
@@ -983,6 +977,9 @@ export async function initPopup(
         if (previewId) {
           void sendStopPreview(previewId);
         }
+        if (destroyed || requestSeq !== previewRequestSeq) {
+          return;
+        }
         inlineErrorsByItemId.set(
           item.id,
           response.error ?? 'Failed to start preview.',
@@ -1036,6 +1033,9 @@ export async function initPopup(
             .catch(() => undefined);
         },
         onError: (message) => {
+          if (destroyed || requestSeq !== previewRequestSeq) {
+            return;
+          }
           inlineErrorsByItemId.set(item.id, message);
           if (!mounted) {
             mountFailed = true;
@@ -1065,6 +1065,9 @@ export async function initPopup(
       if (previewId) {
         void sendStopPreview(previewId);
       }
+      if (destroyed || requestSeq !== previewRequestSeq) {
+        return;
+      }
       inlineErrorsByItemId.set(
         item.id,
         error instanceof Error ? error.message : String(error),
@@ -1083,7 +1086,7 @@ export async function initPopup(
     if (destroyed || activeTabId === null) {
       return;
     }
-    inlineErrorsByItemId.delete(item.id);
+    const clearedError = inlineErrorsByItemId.delete(item.id);
     try {
       const response = (await chromeApi.runtime.sendMessage({
         type: 'FOCUS_PAGE_VIDEO',
@@ -1109,6 +1112,8 @@ export async function initPopup(
           item.id,
           'No matching video element found on the page.',
         );
+        render();
+      } else if (clearedError) {
         render();
       }
     } catch (error) {

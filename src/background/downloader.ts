@@ -907,15 +907,16 @@ export class DownloadCoordinator {
     extraUrls?: string[],
   ): Promise<{ previewId: string; ruleIds: number[] }> {
     const previewId = `preview-${this.generateJobId()}`;
-    const item = await this.findMediaItem(tabId, itemId);
-    if (!item) {
-      return { previewId, ruleIds: [] };
-    }
-
-    const itemUrls = uniqueNonEmptyStrings([item.url, ...(extraUrls ?? [])]);
-    const hasHeaders = Boolean(item.referer?.trim() || item.origin?.trim());
 
     return this.jobMutex.run('preview-rules', async () => {
+      const item = await this.findMediaItem(tabId, itemId);
+      if (!item) {
+        return { previewId, ruleIds: [] };
+      }
+
+      const itemUrls = uniqueNonEmptyStrings([item.url, ...(extraUrls ?? [])]);
+      const hasHeaders = Boolean(item.referer?.trim() || item.origin?.trim());
+
       const ruleIds = hasHeaders
         ? await this.headerRules.acquireForUrls({
             urls: itemUrls,
@@ -1032,7 +1033,7 @@ export class DownloadCoordinator {
       }
       const allRuleIds: number[] = [];
       for (const entry of entries) {
-        if (Array.isArray(entry.ruleIds)) {
+        if (entry && typeof entry === 'object' && Array.isArray(entry.ruleIds)) {
           allRuleIds.push(...entry.ruleIds);
         }
       }

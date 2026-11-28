@@ -28,6 +28,8 @@ function createFakeHlsHarness(options: { isSupported?: boolean } = {}) {
   class FakeBaseLoader {
     abortCalls = 0;
     destroyCalls = 0;
+    context: HlsLoaderContext | null = null;
+    stats = { aborted: false };
 
     load(
       context: HlsLoaderContext,
@@ -292,5 +294,57 @@ describe('mountVideoPreview', () => {
     } finally {
       HTMLMediaElement.prototype.canPlayType = origCanPlayType;
     }
+  });
+
+  it('sets loader.context immediately in load() and invokes onAbort once with stats.aborted = true on repeated pre-load abort()', async () => {
+    const container = document.getElementById('host')!;
+    const harness = createFakeHlsHarness({ isSupported: true });
+    const deferred = createDeferred();
+    const ensureUrls = vi.fn(() => deferred.promise);
+
+    const handle = mountVideoPreview({
+      container,
+      url: 'https://cdn.example.com/master.m3u8',
+      kind: 'hls',
+      ensureUrls,
+      HlsImpl: harness.HlsImpl,
+    });
+
+    const WrappedLoader = harness.instances[0].config.loader!;
+    const loader = new WrappedLoader();
+    const context: HlsLoaderContext = {
+      url: 'https://cdn.example.com/key.bin',
+      responseType: 'arraybuffer',
+      type: 'key',
+    };
+    const onAbort = vi.fn();
+
+    loader.load(
+      context,
+      { loadPolicy: {} },
+      {
+        onSuccess: vi.fn(),
+        onError: vi.fn(),
+        onTimeout: vi.fn(),
+        onAbort,
+      },
+    );
+
+    expect(loader.context).toBe(context);
+    expect(harness.superLoadCalls).toHaveLength(0);
+
+    loader.abort?.();
+    loader.abort?.();
+
+    expect(loader.stats.aborted).toBe(true);
+    expect(onAbort).toHaveBeenCalledTimes(1);
+    expect(onAbort).toHaveBeenCalledWith(loader.stats, context, null);
+
+    deferred.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(harness.superLoadCalls).toHaveLength(0);
+
+    handle.destroy();
   });
 });

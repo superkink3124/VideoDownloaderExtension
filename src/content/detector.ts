@@ -69,7 +69,9 @@ export function captureVideoThumbnail(video: HTMLVideoElement): VideoPreviewMedi
   );
   if (posterResolved) {
     if (posterResolved.startsWith('data:')) {
-      result.thumbnailDataUrl = posterResolved;
+      if (/^data:image\//i.test(posterResolved)) {
+        result.thumbnailDataUrl = posterResolved;
+      }
     } else {
       result.posterUrl = posterResolved;
     }
@@ -336,7 +338,6 @@ export function startMediaDetector(
         ...(snapshot.pagePreview ? { pagePreview: snapshot.pagePreview } : {}),
         title: snapshot.title,
       });
-      return;
     }
 
     if (snapshot.title !== lastReportedTitle) {
@@ -351,7 +352,8 @@ export function startMediaDetector(
     const changedEntries: PageMediaEntry[] = [];
     for (const entry of snapshot.entries) {
       const nextEntryKey = previewKey(entry);
-      if (nextEntryKey && nextEntryKey !== reportedEntryPreviews.get(entry.url)) {
+      const hasPreview = Boolean(entry.thumbnailDataUrl || entry.posterUrl);
+      if (hasPreview && nextEntryKey !== reportedEntryPreviews.get(entry.url)) {
         changedEntries.push(entry);
       }
     }
