@@ -1,14 +1,16 @@
-export type MediaKind = 'direct' | 'hls' | 'dash';
+export type MediaKind = 'direct' | 'hls' | 'dash' | 'youtube';
 
 export interface VideoPreviewMedia {
   thumbnailDataUrl?: string;
   posterUrl?: string;
+  durationSeconds?: number;
 }
 
 export interface PageMediaEntry {
   url: string;
   thumbnailDataUrl?: string;
   posterUrl?: string;
+  durationSeconds?: number;
 }
 
 export interface MediaItem {
@@ -19,6 +21,7 @@ export interface MediaItem {
   mimeType?: string;
   extension?: string;
   sizeBytes?: number;
+  durationSeconds?: number;
   title?: string;
   referer?: string;
   origin?: string;
@@ -26,6 +29,8 @@ export interface MediaItem {
   source: 'network' | 'dom';
   thumbnailDataUrl?: string;
   posterUrl?: string;
+  youtubeVariants?: StreamVariant[];
+  cipheredOnly?: boolean;
 }
 
 export interface StreamVariant {
@@ -38,6 +43,7 @@ export interface StreamVariant {
   container: 'ts' | 'fmp4' | 'webm' | 'unknown';
   url: string;
   audioUrl?: string;
+  hasAudio?: boolean;
   supported: boolean;
   unsupportedReason?: string;
 }
@@ -45,6 +51,8 @@ export interface StreamVariant {
 export interface ManifestInspectionResult {
   isLive: boolean;
   isDrm: boolean;
+  durationSeconds?: number;
+  hasAudio?: boolean;
   variants: StreamVariant[];
   error?: string;
 }
@@ -91,6 +99,14 @@ export type RuntimeMessage =
       entries?: PageMediaEntry[];
       pagePreview?: VideoPreviewMedia;
       title: string;
+      youtubeData?: {
+        videoId: string;
+        title: string;
+        durationSeconds?: number;
+        thumbnailUrl?: string;
+        variants: StreamVariant[];
+        cipheredOnly: boolean;
+      };
     }
   | {
       type: 'PAGE_PREVIEW_UPDATED';
@@ -183,8 +199,9 @@ export type RuntimeMessage =
       itemId: string;
       tabId: number;
       url: string;
-      kind: 'hls' | 'dash';
+      kind: 'hls' | 'dash' | 'youtube';
       variantId?: string;
+      variants?: StreamVariant[];
       title: string;
       referer?: string;
       origin?: string;

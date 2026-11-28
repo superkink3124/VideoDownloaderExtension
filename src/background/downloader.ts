@@ -583,6 +583,9 @@ export class DownloadCoordinator {
       if (item.kind === 'direct') {
         return this.startDirectDownload(tabId, item, rawTitle);
       }
+      if (item.kind !== 'hls' && item.kind !== 'dash') {
+        throw new Error(`Unsupported stream download kind: ${item.kind}`);
+      }
       return this.startStreamDownload(
         tabId,
         { ...item, kind: item.kind },

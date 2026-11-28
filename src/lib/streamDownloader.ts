@@ -8,7 +8,9 @@ import { decryptAes128Segment } from './aes128';
 import { buildDashTrackPlan, inspectDashManifest } from './dashParser';
 import { fetchTextWithRetry, fetchBytesWithRetry, runFetchPool } from './fetchPool';
 import {
+  type HlsByteRange,
   type HlsMediaPlaylist,
+  type HlsSegment,
   inspectHlsManifest,
   parseHlsMediaPlaylist,
 } from './hlsParser';
@@ -28,8 +30,9 @@ export interface InspectStreamInput {
 export interface DownloadAndAssembleStreamInput {
   jobId: string;
   url: string;
-  kind: 'hls' | 'dash';
+  kind: 'hls' | 'dash' | 'youtube';
   variantId?: string;
+  variants?: StreamVariant[];
   title: string;
   referer?: string;
   origin?: string;
@@ -201,20 +204,31 @@ function validateHlsMediaPlaylist(
   }
 }
 
+function getInitCacheKey(initUrl: string, range?: HlsByteRange): string {
+  return `${initUrl}#${range?.offset ?? ''}:${range?.length ?? ''}`;
+}
+
+function getSegmentInitKey(seg?: HlsSegment): string | undefined {
+  if (!seg?.initUrl) {
+    return undefined;
+  }
+  return getInitCacheKey(seg.initUrl, seg.initByterange);
+}
+
 function buildHlsFmp4TrackInput(
   playlist: HlsMediaPlaylist,
   segments: Uint8Array[],
   initMap: Map<string, Uint8Array>,
 ): { init?: Uint8Array; segments: Uint8Array[] } {
-  const firstInitUrl = playlist.segments.find((seg) => seg.initUrl)?.initUrl;
-  const init = firstInitUrl ? initMap.get(firstInitUrl) : undefined;
-  let lastInitUrl = firstInitUrl;
+  const firstInitKey = playlist.segments.map((seg) => getSegmentInitKey(seg)).find(Boolean);
+  const init = firstInitKey ? initMap.get(firstInitKey) : undefined;
+  let lastInitKey = firstInitKey;
 
   const preparedSegments = segments.map((segBytes, idx) => {
-    const segInitUrl = playlist.segments[idx]?.initUrl;
-    if (segInitUrl && segInitUrl !== lastInitUrl) {
-      lastInitUrl = segInitUrl;
-      const newInit = initMap.get(segInitUrl);
+    const segInitKey = getSegmentInitKey(playlist.segments[idx]);
+    if (segInitKey && segInitKey !== lastInitKey) {
+      lastInitKey = segInitKey;
+      const newInit = initMap.get(segInitKey);
       if (newInit) {
         return concatRawSegments([newInit, segBytes]);
       }
@@ -288,22 +302,32 @@ async function downloadHlsStream(
         .filter((uri): uri is string => Boolean(uri)),
     ),
   );
-  const uniqueInitUris = Array.from(
-    new Set(
-      allSegments
-        .map((seg) => seg.initUrl)
-        .filter((uri): uri is string => Boolean(uri)),
-    ),
-  );
+  const uniqueInitRequests = new Map<
+    string,
+    { key: string; uri: string; range?: HlsByteRange }
+  >();
+  for (const seg of allSegments) {
+    if (!seg.initUrl) {
+      continue;
+    }
+    const cacheKey = getInitCacheKey(seg.initUrl, seg.initByterange);
+    if (!uniqueInitRequests.has(cacheKey)) {
+      uniqueInitRequests.set(cacheKey, {
+        key: cacheKey,
+        uri: seg.initUrl,
+        ...(seg.initByterange ? { range: seg.initByterange } : {}),
+      });
+    }
+  }
 
   await ensureRules([
     ...uniqueKeyUris,
-    ...uniqueInitUris,
+    ...Array.from(uniqueInitRequests.values(), (req) => req.uri),
     ...allSegments.map((seg) => seg.url),
   ]);
 
   const totalUnits =
-    uniqueKeyUris.length + uniqueInitUris.length + allSegments.length;
+    uniqueKeyUris.length + uniqueInitRequests.size + allSegments.length;
   let completedUnits = 0;
 
   progress.reportDownloading(0, totalUnits, 'Starting HLS download...');
@@ -312,18 +336,29 @@ async function downloadHlsStream(
   const initCache = new Map<string, Uint8Array>();
 
   const auxiliaryRequests: Array<{
+    cacheKey: string;
     uri: string;
+    range?: HlsByteRange;
     target: Map<string, Uint8Array>;
   }> = [
-    ...uniqueKeyUris.map((uri) => ({ uri, target: keyCache })),
-    ...uniqueInitUris.map((uri) => ({ uri, target: initCache })),
+    ...uniqueKeyUris.map((uri) => ({ cacheKey: uri, uri, target: keyCache })),
+    ...Array.from(uniqueInitRequests.values(), (req) => ({
+      cacheKey: req.key,
+      uri: req.uri,
+      ...(req.range ? { range: req.range } : {}),
+      target: initCache,
+    })),
   ];
 
   await runFetchPool(
     auxiliaryRequests,
     async (req) => {
-      const bytes = await fetchBytesWithRetry(req.uri, { signal, fetchImpl });
-      req.target.set(req.uri, bytes);
+      const bytes = await fetchBytesWithRetry(req.uri, {
+        signal,
+        fetchImpl,
+        ...(req.range ? { range: req.range } : {}),
+      });
+      req.target.set(req.cacheKey, bytes);
       completedUnits += 1;
       progress.reportDownloading(completedUnits, totalUnits);
     },
@@ -351,7 +386,11 @@ async function downloadHlsStream(
   await runFetchPool(
     segmentTasks,
     async (task) => {
-      let bytes = await fetchBytesWithRetry(task.seg.url, { signal, fetchImpl });
+      let bytes = await fetchBytesWithRetry(task.seg.url, {
+        signal,
+        fetchImpl,
+        ...(task.seg.byterange ? { range: task.seg.byterange } : {}),
+      });
       if (task.seg.key) {
         const keyBytes = keyCache.get(task.seg.key.uri);
         if (!keyBytes) {
@@ -491,6 +530,125 @@ async function downloadDashStream(
   };
 }
 
+function selectYoutubeVariant(
+  variants: StreamVariant[] | undefined,
+  variantId?: string,
+): StreamVariant {
+  if (!variants || variants.length === 0) {
+    throw new Error('No downloadable YouTube stream variants found.');
+  }
+
+  if (variantId !== undefined) {
+    const chosen = variants.find((v) => v.id === variantId);
+    if (!chosen) {
+      throw new Error(`Stream variant not found: ${variantId}`);
+    }
+    if (!chosen.supported) {
+      throw new Error(
+        chosen.unsupportedReason ?? `Stream variant "${variantId}" is not supported.`,
+      );
+    }
+    return chosen;
+  }
+
+  const supported = variants.filter((v) => v.supported);
+  if (supported.length === 0) {
+    throw new Error(
+      variants[0]?.unsupportedReason ?? 'No downloadable YouTube stream variants found.',
+    );
+  }
+
+  const ranked = [...supported].sort((a, b) => {
+    const heightDiff = (b.height ?? 0) - (a.height ?? 0);
+    if (heightDiff !== 0) {
+      return heightDiff;
+    }
+    const bwDiff = (b.bandwidth ?? 0) - (a.bandwidth ?? 0);
+    if (bwDiff !== 0) {
+      return bwDiff;
+    }
+    return (b.width ?? 0) - (a.width ?? 0);
+  });
+
+  return ranked[0];
+}
+
+async function downloadYoutubeStream(
+  input: DownloadAndAssembleStreamInput,
+  ensureRules: (urls: Array<string | undefined>) => Promise<void>,
+  progress: ReturnType<typeof createProgressReporter>,
+): Promise<AssembledStreamResult> {
+  const { signal, fetchImpl } = input;
+  const variant = selectYoutubeVariant(input.variants, input.variantId);
+
+  if (variant.audioUrl && variant.container === 'webm') {
+    throw new Error(
+      'Split WebM YouTube tracks are not supported; MP4 remuxing requires MP4 tracks.',
+    );
+  }
+
+  await ensureRules([variant.url, variant.audioUrl]);
+
+  const totalUnits = variant.audioUrl ? 2 : 1;
+  let completedUnits = 0;
+
+  progress.reportDownloading(0, totalUnits, 'Starting YouTube download...');
+
+  let videoBytes: Uint8Array | undefined;
+  let audioBytes: Uint8Array | undefined;
+
+  const tasks: Array<() => Promise<void>> = [
+    async () => {
+      videoBytes = await fetchBytesWithRetry(variant.url, { signal, fetchImpl });
+    },
+  ];
+  if (variant.audioUrl) {
+    const audioUrl = variant.audioUrl;
+    tasks.push(async () => {
+      audioBytes = await fetchBytesWithRetry(audioUrl, { signal, fetchImpl });
+    });
+  }
+
+  await runFetchPool(
+    tasks,
+    async (runTask) => {
+      await runTask();
+      completedUnits += 1;
+      progress.reportDownloading(completedUnits, totalUnits);
+    },
+    { concurrency: 2, signal },
+  );
+
+  throwIfAborted(signal);
+
+  if (!videoBytes || videoBytes.byteLength === 0) {
+    throw new Error('Downloaded YouTube media stream is empty.');
+  }
+
+  if (variant.audioUrl) {
+    if (!audioBytes || audioBytes.byteLength === 0) {
+      throw new Error('Downloaded YouTube audio stream is empty.');
+    }
+    progress.reportRemuxing('Merging YouTube tracks to MP4...');
+    const bytes = mergeFmp4TracksToMp4({
+      videoSegments: [videoBytes],
+      audioSegments: [audioBytes],
+    });
+    return {
+      bytes,
+      filename: sanitizeFilename(input.title, 'mp4'),
+      mimeType: 'video/mp4',
+    };
+  }
+
+  const isWebm = variant.container === 'webm';
+  return {
+    bytes: videoBytes,
+    filename: sanitizeFilename(input.title, isWebm ? 'webm' : 'mp4'),
+    mimeType: isWebm ? 'video/webm' : 'video/mp4',
+  };
+}
+
 /**
  * Fetches and inspects an HLS or DASH manifest on demand without storing
  * playlist state globally.
@@ -510,7 +668,7 @@ export async function inspectStream(
 }
 
 /**
- * Downloads, optionally decrypts, and remuxes/merges an HLS or DASH VOD stream
+ * Downloads, optionally decrypts, and remuxes/merges an HLS, DASH, or YouTube stream
  * into an MP4 (or single-track WebM) buffer.
  */
 export async function downloadAndAssembleStream(
@@ -521,6 +679,10 @@ export async function downloadAndAssembleStream(
 
   const ensureRules = createHeaderRuleEnsurer(input.ensureHeaderRules, signal);
   const progress = createProgressReporter(input.jobId, input.onProgress);
+
+  if (input.kind === 'youtube') {
+    return downloadYoutubeStream(input, ensureRules, progress);
+  }
 
   const manifestText = await fetchTextWithRetry(input.url, {
     signal,

@@ -30,6 +30,7 @@ async function runDownloadJob(
       url: message.url,
       kind: message.kind,
       variantId: message.variantId,
+      ...(message.variants ? { variants: message.variants } : {}),
       title: message.title,
       referer: message.referer,
       origin: message.origin,

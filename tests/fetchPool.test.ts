@@ -196,6 +196,50 @@ describe('fetchBytesWithRetry', () => {
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(preAbortedFetch).not.toHaveBeenCalled();
   });
+
+  it('sends Range header when valid range { offset, length } is specified', async () => {
+    const slice = new Uint8Array([10, 20, 30, 40]);
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(slice, {
+        status: 206,
+        headers: { 'content-range': 'bytes 100-103/500' },
+      }),
+    );
+
+    const bytes = await fetchBytesWithRetry('https://cdn.example.com/media.mp4', {
+      fetchImpl: fetchMock,
+      range: { offset: 100, length: 4 },
+    });
+
+    expect(bytes).toEqual(slice);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://cdn.example.com/media.mp4',
+      expect.objectContaining({
+        credentials: 'include',
+        headers: { Range: 'bytes=100-103' },
+      }),
+    );
+  });
+
+  it('omits Range header when range has invalid offset or non-positive length', async () => {
+    const body = new Uint8Array([1, 2]);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(body, { status: 200 }))
+      .mockResolvedValueOnce(new Response(body, { status: 200 }));
+
+    await fetchBytesWithRetry('https://cdn.example.com/a.mp4', {
+      fetchImpl: fetchMock,
+      range: { offset: 0, length: 0 },
+    });
+    await fetchBytesWithRetry('https://cdn.example.com/b.mp4', {
+      fetchImpl: fetchMock,
+      range: { offset: -5, length: 10 },
+    });
+
+    expect(fetchMock.mock.calls[0][1]?.headers).toBeUndefined();
+    expect(fetchMock.mock.calls[1][1]?.headers).toBeUndefined();
+  });
 });
 
 describe('fetchTextWithRetry', () => {

@@ -57,11 +57,71 @@ interface EvaluatedVideoVariant {
 interface DashAnalysis {
   isLive: boolean;
   isDrm: boolean;
+  durationSeconds?: number;
   error?: string;
   entries: EvaluatedVideoVariant[];
 }
 
 const FMP4_EXTENSIONS = new Set(['m4s', 'mp4', 'cmf', 'm4f', 'm4a', 'm4v']);
+const ISO_DURATION_RE =
+  /^P(?:(\d+)Y)?(?:(\d+)M)?(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+(?:[.,]\d+)?)H)?(?:(\d+(?:[.,]\d+)?)M)?(?:(\d+(?:[.,]\d+)?)S)?)?$/i;
+const AUDIO_CODEC_RE = /\b(?:mp4a|opus|ac-3|ec-3|vorbis|flac|alac|mp3)\b/i;
+const VIDEO_CODEC_RE = /\b(?:avc1|avc3|hvc1|hev1|vp08|vp09|vp8|vp9|av01|mp4v|dvh1|dvhe)\b/i;
+
+function parseIso8601Duration(raw?: string): number | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (trimmed.endsWith('T') || trimmed.endsWith('t')) {
+    return undefined;
+  }
+  const match = ISO_DURATION_RE.exec(trimmed);
+  if (!match) {
+    return undefined;
+  }
+  const hasAnyPart = match.slice(1).some((part) => part !== undefined);
+  if (!hasAnyPart) {
+    return undefined;
+  }
+  const years = match[1] ? Number(match[1]) : 0;
+  const months = match[2] ? Number(match[2]) : 0;
+  if (years > 0 || months > 0) {
+    return undefined;
+  }
+  const parsePart = (value?: string) => (value ? Number(value.replace(',', '.')) : 0);
+  const weeks = parsePart(match[3]);
+  const days = parsePart(match[4]);
+  const hours = parsePart(match[5]);
+  const minutes = parsePart(match[6]);
+  const seconds = parsePart(match[7]);
+
+  const total =
+    weeks * 604800 + days * 86400 + hours * 3600 + minutes * 60 + seconds;
+  if (!Number.isFinite(total) || total <= 0) {
+    return undefined;
+  }
+  return Math.round(total * 1e6) / 1e6;
+}
+
+function detectDashHasAudio(
+  codecs: string | undefined,
+  audioUrl: string | undefined,
+): boolean {
+  if (audioUrl) {
+    return true;
+  }
+  if (!codecs || !codecs.trim()) {
+    return true;
+  }
+  if (AUDIO_CODEC_RE.test(codecs)) {
+    return true;
+  }
+  if (VIDEO_CODEC_RE.test(codecs)) {
+    return false;
+  }
+  return true;
+}
 
 function localTagName(el: Element): string {
   const name = el.localName || el.tagName || '';
@@ -358,6 +418,9 @@ function formatVariantLabel(
 function analyzeDashManifest(mpdXml: string, baseUrl: string): DashAnalysis {
   const doc = parseMpdXmlDoc(mpdXml);
   const mpdType = getAttrCaseInsensitive(doc.documentElement, 'type')?.toLowerCase();
+  const durationSeconds = parseIso8601Duration(
+    getAttrCaseInsensitive(doc.documentElement, 'mediaPresentationDuration'),
+  );
   let isLive = mpdType === 'dynamic';
   let isDrm = hasXmlContentProtection(doc);
 
@@ -480,6 +543,7 @@ function analyzeDashManifest(mpdXml: string, baseUrl: string): DashAnalysis {
 
     const pairedAudio =
       container === 'fmp4' ? compatibleAudio : undefined;
+    const audioUrl = pairedAudio?.urls.representativeUrl;
 
     const variant: StreamVariant = {
       id,
@@ -490,7 +554,8 @@ function analyzeDashManifest(mpdXml: string, baseUrl: string): DashAnalysis {
       ...(codecs ? { codecs } : {}),
       container,
       url: videoUrls.representativeUrl,
-      ...(pairedAudio ? { audioUrl: pairedAudio.urls.representativeUrl } : {}),
+      ...(audioUrl ? { audioUrl } : {}),
+      hasAudio: detectDashHasAudio(codecs, audioUrl),
       supported,
       ...(unsupportedReason ? { unsupportedReason } : {}),
     };
@@ -524,6 +589,7 @@ function analyzeDashManifest(mpdXml: string, baseUrl: string): DashAnalysis {
   return {
     isLive: false,
     isDrm: false,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     entries,
   };
 }
@@ -556,6 +622,10 @@ export function inspectDashManifest(
     return {
       isLive: false,
       isDrm: false,
+      ...(analysis.durationSeconds !== undefined
+        ? { durationSeconds: analysis.durationSeconds }
+        : {}),
+      hasAudio: variants.some((v) => v.hasAudio !== false),
       variants,
     };
   } catch (err) {
