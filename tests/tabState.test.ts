@@ -261,6 +261,38 @@ describe('TabStateStore', () => {
     await expect(store.syncBadge(99)).resolves.toBeUndefined();
     await expect(store.clearTab(99)).resolves.toBeUndefined();
   });
+
+  it('persists normalized tab base URL in session storage and distinguishes hash-only vs real navigation', async () => {
+    const store1 = new TabStateStore();
+    await store1.addMediaItems(12, [
+      makeMediaItem({ id: '1', tabId: 12, url: 'https://cdn.test/1.mp4' }),
+    ]);
+    await store1.setTabBaseUrl(12, 'https://site.test/watch?v=1#intro');
+
+    // Simulate SW restart with fresh TabStateStore sharing session storage
+    const store2 = new TabStateStore();
+    expect(await store2.getTabBaseUrl(12)).toBe('https://site.test/watch?v=1');
+
+    // Hash-only URL change should not clear items
+    const changedOnHash = await store2.handleTabUrlChange(
+      12,
+      'https://site.test/watch?v=1#t=42',
+    );
+    expect(changedOnHash).toBe(false);
+    expect(await store2.getTabItems(12)).toHaveLength(1);
+
+    // Real navigation clears items and updates persisted base URL
+    const changedOnNav = await store2.handleTabUrlChange(
+      12,
+      'https://site.test/other#top',
+    );
+    expect(changedOnNav).toBe(true);
+    expect(await store2.getTabItems(12)).toEqual([]);
+    expect(await store2.getTabBaseUrl(12)).toBe('https://site.test/other');
+
+    await store2.clearTab(12);
+    expect(await store2.getTabBaseUrl(12)).toBeUndefined();
+  });
 });
 
 describe('JobStateStore', () => {

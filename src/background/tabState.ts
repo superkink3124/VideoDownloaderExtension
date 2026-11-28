@@ -5,6 +5,7 @@ export const MAX_ITEMS_PER_TAB = 50;
 
 const TAB_ITEMS_KEY_PREFIX = 'tab_media:';
 const TAB_TITLE_KEY_PREFIX = 'tab_title:';
+const TAB_URL_KEY_PREFIX = 'tab_url:';
 const ACTIVE_JOBS_STORAGE_KEY = 'active_download_jobs';
 
 class KeyedMutex {
@@ -82,6 +83,10 @@ export class TabStateStore {
 
   private titleKey(tabId: number): string {
     return `${TAB_TITLE_KEY_PREFIX}${tabId}`;
+  }
+
+  private urlKey(tabId: number): string {
+    return `${TAB_URL_KEY_PREFIX}${tabId}`;
   }
 
   private async setBadgeCount(tabId: number, count: number): Promise<void> {
@@ -162,10 +167,80 @@ export class TabStateStore {
   async clearTab(tabId: number): Promise<void> {
     const itemsKey = this.itemsKey(tabId);
     const titleKey = this.titleKey(tabId);
+    const urlKey = this.urlKey(tabId);
     await this.mutex.run(`tab:${tabId}`, async () => {
       const storage = getSessionStorage(this.storageOverride);
-      await storage.remove([itemsKey, titleKey]);
+      await storage.remove([itemsKey, titleKey, urlKey]);
       await this.setBadgeCount(tabId, 0);
+    });
+  }
+
+  async setTabBaseUrl(tabId: number, rawUrl: string): Promise<void> {
+    if (tabId < 0 || !rawUrl.trim()) {
+      return;
+    }
+    const urlKey = this.urlKey(tabId);
+    const baseUrl = normalizeMediaUrl(rawUrl);
+    await this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      await storage.set({ [urlKey]: baseUrl });
+    });
+  }
+
+  async setTabBaseUrlIfMissing(tabId: number, rawUrl: string): Promise<void> {
+    if (tabId < 0 || !rawUrl.trim()) {
+      return;
+    }
+    const urlKey = this.urlKey(tabId);
+    const baseUrl = normalizeMediaUrl(rawUrl);
+    await this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(urlKey);
+      if (typeof stored[urlKey] === 'string') {
+        return;
+      }
+      await storage.set({ [urlKey]: baseUrl });
+    });
+  }
+
+  async getTabBaseUrl(tabId: number): Promise<string | undefined> {
+    const urlKey = this.urlKey(tabId);
+    return this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(urlKey);
+      return typeof stored[urlKey] === 'string'
+        ? (stored[urlKey] as string)
+        : undefined;
+    });
+  }
+
+  /**
+   * Compares a tab's updated URL (excluding `#hash`) against its persisted base URL.
+   * Returns `true` and clears tab items/title when navigating to a new non-hash URL.
+   */
+  async handleTabUrlChange(tabId: number, rawUrl: string): Promise<boolean> {
+    if (tabId < 0 || !rawUrl.trim()) {
+      return false;
+    }
+    const nextBaseUrl = normalizeMediaUrl(rawUrl);
+    const itemsKey = this.itemsKey(tabId);
+    const titleKey = this.titleKey(tabId);
+    const urlKey = this.urlKey(tabId);
+
+    return this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(urlKey);
+      const prevBaseUrl =
+        typeof stored[urlKey] === 'string'
+          ? (stored[urlKey] as string)
+          : undefined;
+      if (prevBaseUrl === nextBaseUrl) {
+        return false;
+      }
+      await storage.remove([itemsKey, titleKey]);
+      await storage.set({ [urlKey]: nextBaseUrl });
+      await this.setBadgeCount(tabId, 0);
+      return true;
     });
   }
 

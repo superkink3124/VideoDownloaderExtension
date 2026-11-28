@@ -105,10 +105,15 @@ export class DownloadCoordinator {
   private readonly jobHeaders = new Map<string, { referer?: string; origin?: string }>();
   private readonly blobJobIds = new Set<string>();
   private readonly directJobIds = new Set<string>();
+  private readonly unmatchedTerminalDeltas = new Map<
+    number,
+    chrome.downloads.DownloadDelta
+  >();
 
-  private offscreenCreatePromise: Promise<void> | null = null;
   private offscreenCreated = false;
   private activeInspections = 0;
+  private pendingStreamStarts = 0;
+  private pendingDownloadCreations = 0;
 
   constructor(deps: DownloadCoordinatorDeps) {
     this.tabState = deps.tabState;
@@ -168,11 +173,7 @@ export class DownloadCoordinator {
   }
 
   private async ensureOffscreenDocument(): Promise<void> {
-    if (this.offscreenCreatePromise) {
-      return this.offscreenCreatePromise;
-    }
-
-    this.offscreenCreatePromise = (async () => {
+    await this.jobMutex.run('offscreen', async () => {
       if (await this.hasOffscreenDocument()) {
         this.offscreenCreated = true;
         return;
@@ -186,31 +187,33 @@ export class DownloadCoordinator {
           'Fetch, decrypt, and remux HLS/DASH media streams into local MP4 blobs.',
       });
       this.offscreenCreated = true;
-    })().finally(() => {
-      this.offscreenCreatePromise = null;
     });
-
-    return this.offscreenCreatePromise;
   }
 
   private async closeOffscreenIfIdle(): Promise<void> {
-    if (this.activeInspections > 0 || this.offscreenCreatePromise) {
-      return;
-    }
-    const activeJobs = await this.jobState.getAllActiveJobs();
-    if (activeJobs.length > 0) {
-      return;
-    }
-    const exists = this.offscreenCreated || (await this.hasOffscreenDocument());
-    if (!exists) {
-      return;
-    }
-    this.offscreenCreated = false;
-    try {
-      await this.offscreen.closeDocument?.();
-    } catch {
-      // Ignore if already closed.
-    }
+    await this.jobMutex.run('offscreen', async () => {
+      if (this.activeInspections > 0 || this.pendingStreamStarts > 0) {
+        return;
+      }
+      const activeJobs = await this.jobState.getAllActiveJobs();
+      if (
+        activeJobs.length > 0 ||
+        this.activeInspections > 0 ||
+        this.pendingStreamStarts > 0
+      ) {
+        return;
+      }
+      const exists = this.offscreenCreated || (await this.hasOffscreenDocument());
+      if (!exists) {
+        return;
+      }
+      this.offscreenCreated = false;
+      try {
+        await this.offscreen.closeDocument?.();
+      } catch {
+        // Ignore if already closed.
+      }
+    });
   }
 
   private async findMediaItem(
@@ -369,6 +372,10 @@ export class DownloadCoordinator {
     });
     await this.jobState.saveJob(job);
 
+    this.pendingDownloadCreations += 1;
+    let earlyDelta: chrome.downloads.DownloadDelta | undefined;
+    let cancelledWhileStarting = false;
+
     try {
       const downloadId = await this.downloads.download({
         url: item.url,
@@ -378,22 +385,19 @@ export class DownloadCoordinator {
       await this.jobMutex.run(`job:${job.jobId}`, async () => {
         const latest = await this.jobState.getJob(job.jobId);
         if (!latest) {
+          cancelledWhileStarting = true;
+          await this.downloads.cancel?.(downloadId).catch(() => undefined);
+          this.unmatchedTerminalDeltas.delete(downloadId);
           return;
         }
         latest.downloadId = downloadId;
         job.downloadId = downloadId;
         await this.jobState.saveJob(latest);
+        earlyDelta = this.unmatchedTerminalDeltas.get(downloadId);
+        if (earlyDelta) {
+          this.unmatchedTerminalDeltas.delete(downloadId);
+        }
       });
-
-      this.broadcastProgress({
-        jobId: job.jobId,
-        itemId: item.id,
-        tabId,
-        status: 'downloading',
-        percent: 0,
-      });
-
-      return job;
     } catch (error) {
       await this.headerRules.releaseRuleIds(ruleIds).catch(() => undefined);
       this.cleanupJobMaps(job.jobId);
@@ -407,7 +411,30 @@ export class DownloadCoordinator {
         error: toErrorMessage(error),
       });
       throw error;
+    } finally {
+      this.pendingDownloadCreations -= 1;
+      if (this.pendingDownloadCreations === 0) {
+        this.unmatchedTerminalDeltas.clear();
+      }
     }
+
+    if (cancelledWhileStarting) {
+      return { ...job, status: 'cancelled' };
+    }
+
+    if (earlyDelta) {
+      await this.handleDownloadChanged(earlyDelta);
+    } else {
+      this.broadcastProgress({
+        jobId: job.jobId,
+        itemId: item.id,
+        tabId,
+        status: 'downloading',
+        percent: 0,
+      });
+    }
+
+    return job;
   }
 
   private async startStreamDownload(
@@ -417,30 +444,38 @@ export class DownloadCoordinator {
     variantId?: string,
   ): Promise<ActiveDownloadJob> {
     const filename = sanitizeFilename(rawTitle, 'mp4');
-    const ruleIds = await this.headerRules.acquireForUrls({
-      urls: [item.url],
-      referer: item.referer,
-      origin: item.origin,
-    });
-
-    const job: ActiveDownloadJob = {
-      jobId: this.generateJobId(),
-      itemId: item.id,
-      tabId,
-      filename,
-      ruleIds,
-      status: 'queued',
-      percent: 0,
-    };
-
-    this.blobJobIds.add(job.jobId);
-    this.jobHeaders.set(job.jobId, {
-      referer: item.referer,
-      origin: item.origin,
-    });
-    await this.jobState.saveJob(job);
+    this.pendingStreamStarts += 1;
+    let job: ActiveDownloadJob | undefined;
+    let ruleIds: number[] = [];
 
     try {
+      try {
+        ruleIds = await this.headerRules.acquireForUrls({
+          urls: [item.url],
+          referer: item.referer,
+          origin: item.origin,
+        });
+
+        job = {
+          jobId: this.generateJobId(),
+          itemId: item.id,
+          tabId,
+          filename,
+          ruleIds,
+          status: 'queued',
+          percent: 0,
+        };
+
+        this.blobJobIds.add(job.jobId);
+        this.jobHeaders.set(job.jobId, {
+          referer: item.referer,
+          origin: item.origin,
+        });
+        await this.jobState.saveJob(job);
+      } finally {
+        this.pendingStreamStarts -= 1;
+      }
+
       await this.ensureOffscreenDocument();
       await this.runtime.sendMessage({
         type: 'OFFSCREEN_START_DOWNLOAD',
@@ -467,11 +502,13 @@ export class DownloadCoordinator {
       return job;
     } catch (error) {
       await this.headerRules.releaseRuleIds(ruleIds).catch(() => undefined);
-      this.cleanupJobMaps(job.jobId);
-      await this.jobState.deleteJob(job.jobId).catch(() => undefined);
+      if (job) {
+        this.cleanupJobMaps(job.jobId);
+        await this.jobState.deleteJob(job.jobId).catch(() => undefined);
+      }
       await this.closeOffscreenIfIdle();
       this.broadcastProgress({
-        jobId: job.jobId,
+        jobId: job?.jobId ?? this.generateJobId(),
         itemId: item.id,
         tabId,
         status: 'error',
@@ -553,6 +590,8 @@ export class DownloadCoordinator {
     blobUrl: string,
     filename: string,
   ): Promise<void> {
+    let earlyDelta: chrome.downloads.DownloadDelta | undefined;
+
     await this.jobMutex.run(`job:${jobId}`, async () => {
       const job = await this.jobState.getJob(jobId);
       if (!job) {
@@ -571,6 +610,7 @@ export class DownloadCoordinator {
         extractExtensionFromFilename(filename, 'mp4'),
       );
 
+      this.pendingDownloadCreations += 1;
       try {
         const downloadId = await this.downloads.download({
           url: blobUrl,
@@ -584,14 +624,21 @@ export class DownloadCoordinator {
         job.detail = 'Saving file...';
         await this.jobState.saveJob(job);
 
-        this.broadcastProgress({
-          jobId,
-          itemId: job.itemId,
-          tabId: job.tabId,
-          status: 'saving',
-          percent: 95,
-          detail: 'Saving file...',
-        });
+        earlyDelta = this.unmatchedTerminalDeltas.get(downloadId);
+        if (earlyDelta) {
+          this.unmatchedTerminalDeltas.delete(downloadId);
+        }
+
+        if (!earlyDelta) {
+          this.broadcastProgress({
+            jobId,
+            itemId: job.itemId,
+            tabId: job.tabId,
+            status: 'saving',
+            percent: 95,
+            detail: 'Saving file...',
+          });
+        }
       } catch (error) {
         await this.safeSendMessage({
           type: 'OFFSCREEN_REVOKE_BLOB',
@@ -610,8 +657,17 @@ export class DownloadCoordinator {
           error: toErrorMessage(error),
         });
         await this.closeOffscreenIfIdle();
+      } finally {
+        this.pendingDownloadCreations -= 1;
+        if (this.pendingDownloadCreations === 0) {
+          this.unmatchedTerminalDeltas.clear();
+        }
       }
     });
+
+    if (earlyDelta) {
+      await this.handleDownloadChanged(earlyDelta);
+    }
   }
 
   async handleJobError(jobId: string, error: string): Promise<void> {
@@ -695,7 +751,19 @@ export class DownloadCoordinator {
       return;
     }
 
-    const job = await this.jobState.findJobByDownloadId(delta.id);
+    const hadPendingAtEntry = this.pendingDownloadCreations > 0;
+    let job = await this.jobState.findJobByDownloadId(delta.id);
+    if (!job && (hadPendingAtEntry || this.pendingDownloadCreations > 0)) {
+      this.unmatchedTerminalDeltas.set(delta.id, delta);
+      job = await this.jobState.findJobByDownloadId(delta.id);
+      if (!job) {
+        if (this.pendingDownloadCreations === 0) {
+          this.unmatchedTerminalDeltas.delete(delta.id);
+        }
+        return;
+      }
+      this.unmatchedTerminalDeltas.delete(delta.id);
+    }
     if (!job) {
       return;
     }

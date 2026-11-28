@@ -642,6 +642,192 @@ describe('DownloadCoordinator', () => {
     });
     expect(h.closeDocument).toHaveBeenCalledTimes(2);
   });
+
+  it('serializes offscreen close/open so concurrent startStreamDownload or inspectStream never hits a closing document', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(16, [
+      makeItem({
+        id: 'hls-first',
+        tabId: 16,
+        url: 'https://cdn.example.com/first.m3u8',
+        kind: 'hls',
+        extension: 'm3u8',
+      }),
+      makeItem({
+        id: 'hls-second',
+        tabId: 16,
+        url: 'https://cdn.example.com/second.m3u8',
+        kind: 'hls',
+        extension: 'm3u8',
+        referer: 'https://site.test/',
+      }),
+    ]);
+
+    const firstJob = await h.coordinator.startDownload(16, 'hls-first');
+    await h.coordinator.handleBlobReady(firstJob.jobId, 'blob:ext/1', '1.mp4');
+
+    // Pause getAllActiveJobs inside closeOffscreenIfIdle while second stream starts
+    const origGetAllActiveJobs = h.jobState.getAllActiveJobs.bind(h.jobState);
+    let releaseGetAll!: () => void;
+    vi.spyOn(h.jobState, 'getAllActiveJobs').mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        releaseGetAll = resolve;
+      });
+      return origGetAllActiveJobs();
+    });
+
+    // Pause headerRules.acquireForUrls for second stream so it hasn't saved its job yet
+    const origAcquire = h.headerRules.acquireForUrls.bind(h.headerRules);
+    let releaseAcquire!: () => void;
+    vi.spyOn(h.headerRules, 'acquireForUrls').mockImplementationOnce(async (opts) => {
+      await new Promise<void>((resolve) => {
+        releaseAcquire = resolve;
+      });
+      return origAcquire(opts);
+    });
+
+    const completeFirst = h.coordinator.handleDownloadChanged({
+      id: 101,
+      state: { current: 'complete' },
+    });
+    await vi.waitFor(() => expect(releaseGetAll).toBeTypeOf('function'));
+
+    const startSecond = h.coordinator.startDownload(16, 'hls-second');
+    await vi.waitFor(() => expect(releaseAcquire).toBeTypeOf('function'));
+
+    releaseGetAll();
+    await completeFirst;
+    expect(h.closeDocument).not.toHaveBeenCalled();
+
+    releaseAcquire();
+    const secondJob = await startSecond;
+    expect(h.isOffscreenOpen()).toBe(true);
+
+    // Pause closeDocument while a new inspectStream begins: ensureOffscreenDocument must wait and recreate
+    let releaseClose!: () => void;
+    h.closeDocument.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseClose = () => {
+            h.setOffscreenOpen(false);
+            resolve();
+          };
+        }),
+    );
+
+    const cancelSecond = h.coordinator.cancelDownload(secondJob.jobId);
+    await vi.waitFor(() => expect(releaseClose).toBeTypeOf('function'));
+
+    const inspectAfterClose = h.coordinator.inspectStream(16, 'hls-first');
+    expect(h.createDocument).toHaveBeenCalledTimes(1);
+
+    releaseClose();
+    await cancelSecond;
+    await inspectAfterClose;
+
+    expect(h.createDocument).toHaveBeenCalledTimes(2);
+  });
+
+  it('re-processes early handleDownloadChanged arriving before saveJob and cancels pending direct downloads on early cancelDownload', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(17, [
+      makeItem({
+        id: 'hls-fast',
+        tabId: 17,
+        url: 'https://cdn.example.com/fast.m3u8',
+        kind: 'hls',
+        extension: 'm3u8',
+        referer: 'https://site.test/',
+      }),
+      makeItem({
+        id: 'direct-slow',
+        tabId: 17,
+        url: 'https://cdn.example.com/slow.mp4',
+        kind: 'direct',
+        extension: 'mp4',
+        referer: 'https://site.test/',
+      }),
+    ]);
+
+    // Case A: handleDownloadChanged arrives synchronously/early before saveJob persists downloadId
+    const fastJob = await h.coordinator.startDownload(17, 'hls-fast');
+    const origSaveJob = h.jobState.saveJob.bind(h.jobState);
+    let releaseSaveJob!: () => void;
+    vi.spyOn(h.jobState, 'saveJob').mockImplementationOnce(async (job) => {
+      await new Promise<void>((resolve) => {
+        releaseSaveJob = resolve;
+      });
+      return origSaveJob(job);
+    });
+
+    const blobReadyPromise = h.coordinator.handleBlobReady(
+      fastJob.jobId,
+      'blob:ext/fast',
+      'fast.mp4',
+    );
+    await vi.waitFor(() => expect(releaseSaveJob).toBeTypeOf('function'));
+
+    // Fires while downloadId=101 is not yet saved in JobStateStore
+    await h.coordinator.handleDownloadChanged({
+      id: 101,
+      state: { current: 'complete' },
+    });
+
+    releaseSaveJob();
+    await blobReadyPromise;
+
+    expect(h.sentMessages).toContainEqual({
+      type: 'OFFSCREEN_REVOKE_BLOB',
+      target: 'offscreen',
+      jobId: fastJob.jobId,
+    });
+    expect(h.dnr.getActiveRules()).toHaveLength(0);
+    expect(await h.jobState.getJob(fastJob.jobId)).toBeUndefined();
+    expect(h.closeDocument).toHaveBeenCalledTimes(1);
+
+    // Case B: cancelDownload runs while direct downloads.download() is still pending
+    let resolveDirectDownload!: (id: number) => void;
+    h.download.mockImplementationOnce(
+      () =>
+        new Promise<number>((resolve) => {
+          resolveDirectDownload = resolve;
+        }),
+    );
+
+    const startDirectPromise = h.coordinator.startDownload(17, 'direct-slow');
+    await vi.waitFor(() => expect(resolveDirectDownload).toBeTypeOf('function'));
+
+    const activeDirectJobs = await h.coordinator.getTabJobs(17);
+    expect(activeDirectJobs).toHaveLength(1);
+    const pendingJobId = activeDirectJobs[0].jobId;
+
+    await h.coordinator.cancelDownload(pendingJobId);
+    expect(h.cancel).not.toHaveBeenCalled();
+    expect(h.dnr.getActiveRules()).toHaveLength(0);
+
+    resolveDirectDownload(303);
+    await startDirectPromise;
+
+    expect(h.cancel).toHaveBeenCalledWith(303);
+    expect(await h.jobState.getJob(pendingJobId)).toBeUndefined();
+    expect(
+      h.sentMessages.filter(
+        (m) => m.type === 'DOWNLOAD_PROGRESS' && m.progress.jobId === pendingJobId,
+      ),
+    ).toEqual([
+      {
+        type: 'DOWNLOAD_PROGRESS',
+        target: 'popup',
+        progress: {
+          jobId: pendingJobId,
+          itemId: 'direct-slow',
+          tabId: 17,
+          status: 'cancelled',
+          percent: 0,
+        },
+      },
+    ]);
+  });
 });
 
 describe('background/index wiring', () => {
@@ -848,6 +1034,156 @@ describe('background/index wiring', () => {
       );
       await vi.waitFor(() => expect(afterCloseRes).toHaveBeenCalled());
       expect((afterCloseRes.mock.calls[0][0] as { items: MediaItem[] }).items).toEqual([]);
+    });
+  });
+
+  it('preserves sniffed tab media across hash-only tabs.onUpdated after simulated SW restart', async () => {
+    const sharedSession = createSessionStorageMock();
+
+    function createChromeInstance() {
+      const dnr = createDnrMock();
+      const listeners: {
+        beforeSendHeaders?: (details: chrome.webRequest.OnBeforeSendHeadersDetails) => void;
+        headersReceived?: (details: chrome.webRequest.OnHeadersReceivedDetails) => void;
+        tabUpdated?: (
+          tabId: number,
+          changeInfo: { url?: string; title?: string },
+          tab: chrome.tabs.Tab,
+        ) => void;
+        message?: (
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean;
+      } = {};
+
+      const api = {
+        storage: { session: sharedSession },
+        action: { setBadgeText: vi.fn(async () => undefined) },
+        declarativeNetRequest: dnr,
+        webRequest: {
+          onBeforeSendHeaders: {
+            addListener: vi.fn((fn) => {
+              listeners.beforeSendHeaders = fn;
+            }),
+          },
+          onHeadersReceived: {
+            addListener: vi.fn((fn) => {
+              listeners.headersReceived = fn;
+            }),
+          },
+          onErrorOccurred: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async (id: number) => ({
+            id,
+            url: 'https://watch.example.com/episode?id=7',
+          })),
+          onRemoved: { addListener: vi.fn() },
+          onUpdated: {
+            addListener: vi.fn((fn) => {
+              listeners.tabUpdated = fn;
+            }),
+          },
+          onActivated: { addListener: vi.fn() },
+        },
+        downloads: {
+          download: vi.fn(async () => 1),
+          cancel: vi.fn(async () => undefined),
+          onChanged: { addListener: vi.fn() },
+        },
+        offscreen: {
+          createDocument: vi.fn(async () => undefined),
+          closeDocument: vi.fn(async () => undefined),
+          hasDocument: vi.fn(async () => false),
+        },
+        runtime: {
+          id: 'ext-restart-test',
+          getURL: (p: string) => `chrome-extension://ext-restart-test/${p}`,
+          getContexts: vi.fn(async () => []),
+          sendMessage: vi.fn(async () => undefined),
+          onMessage: {
+            addListener: vi.fn((fn) => {
+              listeners.message = fn;
+            }),
+          },
+        },
+      };
+
+      setupBackground(api as unknown as typeof chrome);
+      return { api, listeners };
+    }
+
+    // Instance 1 sniffs media via webRequest before any tabs.onUpdated fires
+    const sw1 = createChromeInstance();
+    sw1.listeners.beforeSendHeaders!({
+      requestId: 'req-bg-1',
+      url: 'https://cdn.example.com/episode-7.m3u8',
+      method: 'GET',
+      frameId: 0,
+      parentFrameId: -1,
+      tabId: 25,
+      type: 'xmlhttprequest',
+      timeStamp: 1700000001000,
+      requestHeaders: [{ name: 'Referer', value: 'https://watch.example.com/episode?id=7' }],
+    } as chrome.webRequest.OnBeforeSendHeadersDetails);
+
+    sw1.listeners.headersReceived!({
+      requestId: 'req-bg-1',
+      url: 'https://cdn.example.com/episode-7.m3u8',
+      method: 'GET',
+      frameId: 0,
+      parentFrameId: -1,
+      tabId: 25,
+      type: 'xmlhttprequest',
+      timeStamp: 1700000001100,
+      statusCode: 200,
+      statusLine: 'HTTP/1.1 200 OK',
+      responseHeaders: [
+        { name: 'Content-Type', value: 'application/vnd.apple.mpegurl' },
+      ],
+    } as chrome.webRequest.OnHeadersReceivedDetails);
+
+    await vi.waitFor(async () => {
+      const state = await new TabStateStore({ storage: sharedSession }).getTabBaseUrl(25);
+      expect(state).toBe('https://watch.example.com/episode?id=7');
+    });
+
+    // Simulate SW restart: brand-new setupBackground sharing the same chrome.storage.session
+    const sw2 = createChromeInstance();
+
+    // Hash-only update wakes SW2 and MUST NOT wipe sniffed media
+    sw2.listeners.tabUpdated!(
+      25,
+      { url: 'https://watch.example.com/episode?id=7#t=120' },
+      { id: 25, url: 'https://watch.example.com/episode?id=7#t=120' } as chrome.tabs.Tab,
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const getRes = vi.fn();
+    sw2.listeners.message!(
+      { type: 'GET_TAB_STATE', target: 'background', tabId: 25 },
+      {},
+      getRes,
+    );
+    await vi.waitFor(() => expect(getRes).toHaveBeenCalled());
+    expect((getRes.mock.calls[0][0] as { items: MediaItem[] }).items).toHaveLength(1);
+
+    // Real URL navigation DOES clear tab media
+    sw2.listeners.tabUpdated!(
+      25,
+      { url: 'https://watch.example.com/episode?id=8' },
+      { id: 25, url: 'https://watch.example.com/episode?id=8' } as chrome.tabs.Tab,
+    );
+    await vi.waitFor(async () => {
+      const checkRes = vi.fn();
+      sw2.listeners.message!(
+        { type: 'GET_TAB_STATE', target: 'background', tabId: 25 },
+        {},
+        checkRes,
+      );
+      await vi.waitFor(() => expect(checkRes).toHaveBeenCalled());
+      expect((checkRes.mock.calls[0][0] as { items: MediaItem[] }).items).toEqual([]);
     });
   });
 });

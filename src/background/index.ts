@@ -8,10 +8,6 @@ import { HeaderRuleManager } from './headerRules';
 import { createSniffer } from './sniffer';
 import { JobStateStore, TabStateStore } from './tabState';
 
-function stripUrlHash(rawUrl: string): string {
-  return normalizeMediaUrl(rawUrl);
-}
-
 function createDomMediaItemId(tabId: number, normalizedUrl: string): string {
   const key = `${tabId}:${normalizedUrl}`;
   let hashA = 0x811c9dc5;
@@ -51,8 +47,6 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
     dnr: chromeApi.declarativeNetRequest,
   });
 
-  const lastTabUrls = new Map<number, string>();
-
   function notifyPopupTabUpdated(tabId: number): void {
     void chromeApi.runtime
       .sendMessage({
@@ -63,10 +57,28 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
       .catch(() => undefined);
   }
 
+  function seedTabBaseUrlFromTabsApi(tabId: number): void {
+    if (tabId < 0 || !chromeApi.tabs?.get) {
+      return;
+    }
+    void chromeApi.tabs
+      .get(tabId)
+      .then((tab) => {
+        if (tab?.url) {
+          return tabState.setTabBaseUrlIfMissing(tabId, tab.url);
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  }
+
   const sniffer = createSniffer({
     extensionId: chromeApi.runtime.id ?? '',
     tabState,
-    onTabChanged: (tabId) => notifyPopupTabUpdated(tabId),
+    onTabChanged: (tabId) => {
+      seedTabBaseUrlFromTabsApi(tabId);
+      notifyPopupTabUpdated(tabId);
+    },
   });
 
   const coordinator = new DownloadCoordinator({
@@ -104,7 +116,6 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
   );
 
   chromeApi.tabs.onRemoved.addListener((tabId) => {
-    lastTabUrls.delete(tabId);
     void tabState.clearTab(tabId);
   });
 
@@ -116,30 +127,17 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
       void tabState.updateTabTitle(tabId, changeInfo.title);
     }
     if (changeInfo.url) {
-      const nextBaseUrl = stripUrlHash(changeInfo.url);
-      const prevBaseUrl = lastTabUrls.get(tabId);
-      if (prevBaseUrl === nextBaseUrl) {
-        return;
-      }
-      lastTabUrls.set(tabId, nextBaseUrl);
-      void tabState.clearTab(tabId).then(() => {
-        notifyPopupTabUpdated(tabId);
+      void tabState.handleTabUrlChange(tabId, changeInfo.url).then((changed) => {
+        if (changed) {
+          notifyPopupTabUpdated(tabId);
+        }
       });
     }
   });
 
   chromeApi.tabs.onActivated.addListener((activeInfo) => {
     void tabState.syncBadge(activeInfo.tabId);
-    if (!lastTabUrls.has(activeInfo.tabId) && chromeApi.tabs.get) {
-      void chromeApi.tabs
-        .get(activeInfo.tabId)
-        .then((tab) => {
-          if (tab?.url && !lastTabUrls.has(activeInfo.tabId)) {
-            lastTabUrls.set(activeInfo.tabId, stripUrlHash(tab.url));
-          }
-        })
-        .catch(() => undefined);
-    }
+    seedTabBaseUrlFromTabsApi(activeInfo.tabId);
   });
 
   chromeApi.downloads.onChanged.addListener((delta) => {
@@ -164,11 +162,11 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         if (typeof tabId !== 'number' || tabId < 0) {
           return false;
         }
-        if (sender.tab?.url && !lastTabUrls.has(tabId)) {
-          lastTabUrls.set(tabId, stripUrlHash(sender.tab.url));
-        }
 
         void (async () => {
+          if (sender.tab?.url) {
+            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+          }
           if (msg.title) {
             await tabState.updateTabTitle(tabId, msg.title);
           }
@@ -214,12 +212,13 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         if (typeof tabId !== 'number' || tabId < 0) {
           return false;
         }
-        if (sender.tab?.url && !lastTabUrls.has(tabId)) {
-          lastTabUrls.set(tabId, stripUrlHash(sender.tab.url));
-        }
-        void tabState.updateTabTitle(tabId, msg.title).then(() => {
+        void (async () => {
+          if (sender.tab?.url) {
+            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+          }
+          await tabState.updateTabTitle(tabId, msg.title);
           sendResponse({ ok: true });
-        });
+        })();
         return true;
       }
 
