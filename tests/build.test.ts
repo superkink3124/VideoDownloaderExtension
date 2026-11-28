@@ -1,29 +1,62 @@
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const distDir = resolve(process.cwd(), 'dist');
 
+function collectDistFiles(dir: string): string[] {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  const files: string[] = [];
+
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...collectDistFiles(fullPath));
+    } else if (entry.isFile()) {
+      files.push(fullPath);
+    }
+  }
+
+  return files;
+}
+
 describe('MV3 build output', () => {
-  it('emits valid manifest.json with manifest_version 3', () => {
+  it('emits valid manifest.json with manifest_version 3 and strict permissions', () => {
     const manifestPath = resolve(distDir, 'manifest.json');
     expect(existsSync(manifestPath)).toBe(true);
 
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
       manifest_version: number;
+      permissions?: string[];
+      host_permissions?: string[];
+      externally_connectable?: unknown;
+      content_security_policy?: unknown;
       background?: { service_worker?: string; type?: string };
       action?: { default_popup?: string };
       content_scripts?: Array<{ js?: string[] }>;
     };
 
     expect(manifest.manifest_version).toBe(3);
+    expect(manifest.permissions).toEqual([
+      'webRequest',
+      'downloads',
+      'offscreen',
+      'storage',
+      'tabs',
+      'declarativeNetRequest',
+    ]);
+    expect(manifest.host_permissions).toEqual(['<all_urls>']);
+    expect(manifest.externally_connectable).toBeUndefined();
+    if (manifest.content_security_policy !== undefined) {
+      expect(JSON.stringify(manifest.content_security_policy)).not.toMatch(/https?:\/\/|wss?:\/\//i);
+    }
     expect(manifest.background?.service_worker).toBe('background.js');
     expect(manifest.background?.type).toBe('module');
     expect(manifest.action?.default_popup).toBe('popup.html');
     expect(manifest.content_scripts?.[0]?.js).toContain('content.js');
   });
 
-  it('emits all required entry scripts, html pages, stylesheet, and icons', () => {
+  it('emits all required entry scripts, html pages, stylesheet, and valid PNG icons', () => {
     const requiredFiles = [
       'background.js',
       'offscreen.js',
@@ -40,10 +73,50 @@ describe('MV3 build output', () => {
     for (const file of requiredFiles) {
       expect(existsSync(resolve(distDir, file)), `${file} should exist in dist/`).toBe(true);
     }
+
+    const pngIcons = ['icons/icon16.png', 'icons/icon48.png', 'icons/icon128.png'];
+    for (const icon of pngIcons) {
+      const bytes = readFileSync(resolve(distDir, icon));
+      expect(bytes.length).toBeGreaterThanOrEqual(8);
+      expect(Array.from(bytes.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+    }
   });
 
-  it('bundles content.js as classic script without ESM import statements', () => {
+  it('bundles content.js as a self-contained IIFE without static import or export statements', () => {
     const contentJs = readFileSync(resolve(distDir, 'content.js'), 'utf8');
-    expect(contentJs).not.toMatch(/(?:^|\n)\s*import\s+/);
+    expect(contentJs).not.toMatch(/(?:^|[\n;])\s*import\s+/);
+    expect(contentJs).not.toMatch(/(?:^|[\n;])\s*export\s+/);
+  });
+
+  it('contains no remote script tags, CDN links, or telemetry references in dist JS/HTML', () => {
+    const distFiles = collectDistFiles(distDir).filter(
+      (file) => file.endsWith('.js') || file.endsWith('.html'),
+    );
+    expect(distFiles.length).toBeGreaterThan(0);
+
+    const forbiddenPatterns = [
+      /<script[^>]+src=["']http/i,
+      /unpkg\.com/i,
+      /jsdelivr\.net/i,
+      /cdnjs\.cloudflare\.com/i,
+      /google-analytics/i,
+      /googletagmanager/i,
+    ];
+
+    for (const file of distFiles) {
+      const content = readFileSync(file, 'utf8');
+      for (const pattern of forbiddenPatterns) {
+        expect(content, `${file} matched forbidden pattern ${pattern}`).not.toMatch(pattern);
+      }
+    }
+  });
+
+  it('keeps total dist JS bundle size under 1 MB', () => {
+    const jsFiles = collectDistFiles(distDir).filter((file) => file.endsWith('.js'));
+    expect(jsFiles.length).toBeGreaterThan(0);
+
+    const totalBytes = jsFiles.reduce((sum, file) => sum + statSync(file).size, 0);
+    expect(totalBytes).toBeGreaterThan(0);
+    expect(totalBytes).toBeLessThan(1048576);
   });
 });
