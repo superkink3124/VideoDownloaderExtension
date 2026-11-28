@@ -1,9 +1,12 @@
 import { createFile, MP4BoxBuffer } from 'mp4box';
-import { describe, expect, it } from 'vitest';
+import muxjs from 'mux.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   concatRawSegments,
   mergeFmp4TracksToMp4,
+  mergeFmp4TracksToMp4Chunks,
   remuxTsSegmentsToMp4,
+  remuxTsSegmentsToMp4Chunks,
 } from '../src/lib/remuxer';
 
 // ---------------------------------------------------------------------------
@@ -771,6 +774,10 @@ function makeProgressiveMp4(options: {
 // ---------------------------------------------------------------------------
 
 describe('remuxer', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   describe('concatRawSegments', () => {
     it('concatenates segments accurately in order', () => {
       const a = new Uint8Array([1, 2, 3]);
@@ -834,6 +841,84 @@ describe('remuxer', () => {
       expect(() => remuxTsSegmentsToMp4([new Uint8Array([1, 2, 3, 4])])).toThrow(
         /remux|TS|media/i,
       );
+    });
+
+    it('merges separate video and audio initSegments via mergeFmp4TracksToMp4 when mux.js emits separate video and audio data events', () => {
+      const videoInit = makeFmp4InitSegment({
+        kind: 'video',
+        trackId: 1,
+        timescale: 90000,
+        width: 1280,
+        height: 720,
+      });
+      const audioInit = makeFmp4InitSegment({
+        kind: 'audio',
+        trackId: 1,
+        timescale: 48000,
+        sampleRate: 48000,
+        channels: 2,
+      });
+      const vSample = new Uint8Array([0x00, 0x00, 0x00, 0x03, 0x65, 0x11, 0x22]);
+      const aSample = new Uint8Array([0xaa, 0xbb, 0xcc, 0xdd]);
+      const videoData = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: vSample, duration: 3000, isSync: true }],
+      });
+      const audioData = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: aSample, duration: 1024, isSync: true }],
+      });
+
+      const runWithEvents = (
+        events: Array<{ type: 'video' | 'audio'; initSegment: Uint8Array; data: Uint8Array }>,
+      ) => {
+        const listeners = new Map<string, Array<(event: unknown) => void>>();
+        vi.spyOn(muxjs.mp4, 'Transmuxer').mockImplementation(function () {
+          return {
+            on(ev: string, cb: (event: unknown) => void) {
+              const list = listeners.get(ev) ?? [];
+              list.push(cb);
+              listeners.set(ev, list);
+            },
+            off() {},
+            push() {},
+            flush() {
+              for (const event of events) {
+                for (const cb of listeners.get('data') ?? []) {
+                  cb(event);
+                }
+              }
+            },
+            dispose() {},
+          } as unknown as InstanceType<typeof muxjs.mp4.Transmuxer>;
+        });
+
+        const mp4 = remuxTsSegmentsToMp4([new Uint8Array([0x47, 0x40, 0x00, 0x10])]);
+        const parsed = parseWithMp4Box(mp4);
+        const info = parsed.getInfo();
+        expect(info.hasMoov).toBe(true);
+        expect(parsed.moov.traks.map((t) => t.tkhd.track_id)).toEqual([1, 2]);
+        expect(info.videoTracks).toHaveLength(1);
+        expect(info.audioTracks).toHaveLength(1);
+        expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample));
+        expect(Array.from(parsed.getTrackSample(2, 0).data ?? [])).toEqual(Array.from(aSample));
+      };
+
+      runWithEvents([
+        { type: 'video', initSegment: videoInit, data: videoData },
+        { type: 'audio', initSegment: audioInit, data: audioData },
+      ]);
+
+      vi.restoreAllMocks();
+
+      runWithEvents([
+        { type: 'audio', initSegment: audioInit, data: audioData },
+        { type: 'video', initSegment: videoInit, data: videoData },
+      ]);
     });
   });
 
@@ -1226,6 +1311,54 @@ describe('remuxer', () => {
       expect(Array.from(parsedDual.getTrackSample(2, 0).data ?? [])).toEqual(
         Array.from(aSample),
       );
+    });
+
+    it('emits unconcatenated chunk arrays from remuxTsSegmentsToMp4Chunks and mergeFmp4TracksToMp4Chunks matching full MP4 bytes', () => {
+      const videoInit = makeFmp4InitSegment({
+        kind: 'video',
+        trackId: 1,
+        timescale: 90000,
+      });
+      const audioInit = makeFmp4InitSegment({
+        kind: 'audio',
+        trackId: 1,
+        timescale: 48000,
+      });
+      const vSample = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x65, 0xaa, 0xbb, 0xcc]);
+      const aSample = new Uint8Array([0x12, 0x34, 0x56]);
+      const videoSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: vSample, duration: 3000, isSync: true }],
+      });
+      const audioSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: aSample, duration: 1024, isSync: true }],
+      });
+
+      const chunks = mergeFmp4TracksToMp4Chunks({
+        videoInit,
+        videoSegments: [videoSeg],
+        audioInit,
+        audioSegments: [audioSeg],
+      });
+      expect(chunks.length).toBeGreaterThanOrEqual(4);
+      expect(concatRawSegments(chunks)).toEqual(
+        mergeFmp4TracksToMp4({
+          videoInit,
+          videoSegments: [videoSeg],
+          audioInit,
+          audioSegments: [audioSeg],
+        }),
+      );
+
+      const tsSeg = buildValidTsSegment({ startPts: 0, includeAudio: true });
+      const tsChunks = remuxTsSegmentsToMp4Chunks([tsSeg]);
+      expect(tsChunks.length).toBeGreaterThanOrEqual(2);
+      expect(concatRawSegments(tsChunks)).toEqual(remuxTsSegmentsToMp4([tsSeg]));
     });
   });
 });

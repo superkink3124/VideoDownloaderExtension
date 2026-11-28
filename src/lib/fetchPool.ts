@@ -3,6 +3,7 @@ export interface FetchRetryOptions {
   maxRetries?: number;
   fetchImpl?: typeof fetch;
   credentials?: RequestCredentials;
+  range?: { offset: number; length: number };
 }
 
 export interface FetchPoolOptions {
@@ -90,7 +91,19 @@ export async function fetchBytesWithRetry(
     maxRetries = 2,
     fetchImpl = fetch,
     credentials = 'include',
+    range,
   } = options;
+
+  const rangeOffset = range ? Math.floor(range.offset) : -1;
+  const rangeLength = range ? Math.floor(range.length) : 0;
+  const rangeHeader =
+    range !== undefined &&
+    Number.isFinite(range.offset) &&
+    Number.isFinite(range.length) &&
+    rangeOffset >= 0 &&
+    rangeLength > 0
+      ? `bytes=${rangeOffset}-${rangeOffset + rangeLength - 1}`
+      : undefined;
 
   const retries = Math.max(0, Math.floor(maxRetries));
 
@@ -103,6 +116,7 @@ export async function fetchBytesWithRetry(
       const response = await fetchImpl(url, {
         credentials,
         signal,
+        ...(rangeHeader ? { headers: { Range: rangeHeader } } : {}),
       });
 
       if (!response.ok) {

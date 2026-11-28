@@ -1,11 +1,12 @@
 import { normalizeMediaUrl } from '../shared/mediaClassifier';
-import type { ActiveDownloadJob, MediaItem } from '../shared/types';
+import type { ActiveDownloadJob, MediaItem, VideoPreviewMedia } from '../shared/types';
 
 export const MAX_ITEMS_PER_TAB = 50;
 
 const TAB_ITEMS_KEY_PREFIX = 'tab_media:';
 const TAB_TITLE_KEY_PREFIX = 'tab_title:';
 const TAB_URL_KEY_PREFIX = 'tab_url:';
+const TAB_PREVIEW_KEY_PREFIX = 'tab_preview:';
 const ACTIVE_JOBS_STORAGE_KEY = 'active_download_jobs';
 
 class KeyedMutex {
@@ -46,12 +47,34 @@ function getActionApi(override?: ActionBadgeLike): ActionBadgeLike | undefined {
   return override ?? globalThis.chrome?.action;
 }
 
+function normalizePositiveDuration(duration?: number): number | undefined {
+  return typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+    ? duration
+    : undefined;
+}
+
 function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
+  const thumbnailDataUrl = incoming.thumbnailDataUrl || existing.thumbnailDataUrl;
+  const posterUrl = incoming.posterUrl || existing.posterUrl;
+  const durationSeconds =
+    normalizePositiveDuration(incoming.durationSeconds) ??
+    normalizePositiveDuration(existing.durationSeconds);
+  const youtubeVariants =
+    incoming.youtubeVariants && incoming.youtubeVariants.length > 0
+      ? incoming.youtubeVariants
+      : incoming.youtubeVariants !== undefined && !existing.youtubeVariants?.length
+        ? incoming.youtubeVariants
+        : existing.youtubeVariants;
+  const cipheredOnly =
+    incoming.cipheredOnly !== undefined ? incoming.cipheredOnly : existing.cipheredOnly;
   return {
     id: existing.id,
     tabId: existing.tabId,
     url: existing.url,
-    kind: incoming.mimeType ? incoming.kind : existing.kind,
+    kind:
+      incoming.mimeType || incoming.kind === 'youtube'
+        ? incoming.kind
+        : existing.kind,
     mimeType: incoming.mimeType || existing.mimeType,
     extension: incoming.extension || existing.extension,
     sizeBytes: incoming.sizeBytes !== undefined ? incoming.sizeBytes : existing.sizeBytes,
@@ -60,6 +83,11 @@ function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
     origin: incoming.origin || existing.origin,
     detectedAt: Math.max(existing.detectedAt, incoming.detectedAt),
     source: existing.source === 'network' || incoming.source === 'network' ? 'network' : existing.source,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+    ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+    ...(posterUrl ? { posterUrl } : {}),
+    ...(youtubeVariants !== undefined ? { youtubeVariants } : {}),
+    ...(cipheredOnly !== undefined ? { cipheredOnly } : {}),
   };
 }
 
@@ -87,6 +115,10 @@ export class TabStateStore {
 
   private urlKey(tabId: number): string {
     return `${TAB_URL_KEY_PREFIX}${tabId}`;
+  }
+
+  private previewKey(tabId: number): string {
+    return `${TAB_PREVIEW_KEY_PREFIX}${tabId}`;
   }
 
   private async setBadgeCount(tabId: number, count: number): Promise<void> {
@@ -168,9 +200,10 @@ export class TabStateStore {
     const itemsKey = this.itemsKey(tabId);
     const titleKey = this.titleKey(tabId);
     const urlKey = this.urlKey(tabId);
+    const previewKey = this.previewKey(tabId);
     await this.mutex.run(`tab:${tabId}`, async () => {
       const storage = getSessionStorage(this.storageOverride);
-      await storage.remove([itemsKey, titleKey, urlKey]);
+      await storage.remove([itemsKey, titleKey, urlKey, previewKey]);
       await this.setBadgeCount(tabId, 0);
     });
   }
@@ -226,6 +259,7 @@ export class TabStateStore {
     const itemsKey = this.itemsKey(tabId);
     const titleKey = this.titleKey(tabId);
     const urlKey = this.urlKey(tabId);
+    const previewKey = this.previewKey(tabId);
 
     return this.mutex.run(`tab:${tabId}`, async () => {
       const storage = getSessionStorage(this.storageOverride);
@@ -237,10 +271,67 @@ export class TabStateStore {
       if (prevBaseUrl === nextBaseUrl) {
         return false;
       }
-      await storage.remove([itemsKey, titleKey]);
+      if (prevBaseUrl === undefined) {
+        await storage.set({ [urlKey]: nextBaseUrl });
+        return false;
+      }
+      await storage.remove([itemsKey, titleKey, previewKey]);
       await storage.set({ [urlKey]: nextBaseUrl });
       await this.setBadgeCount(tabId, 0);
       return true;
+    });
+  }
+
+  async setTabPreview(tabId: number, preview: VideoPreviewMedia): Promise<void> {
+    if (tabId < 0) {
+      return;
+    }
+    const incomingThumb = preview.thumbnailDataUrl;
+    const incomingPoster = preview.posterUrl;
+    const incomingDuration = normalizePositiveDuration(preview.durationSeconds);
+    if (!incomingThumb && !incomingPoster && incomingDuration === undefined) {
+      return;
+    }
+    const previewKey = this.previewKey(tabId);
+    await this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(previewKey);
+      const existing = stored[previewKey] as VideoPreviewMedia | undefined;
+      const thumbnailDataUrl = incomingThumb || existing?.thumbnailDataUrl;
+      const posterUrl = incomingPoster || existing?.posterUrl;
+      const durationSeconds =
+        incomingDuration ?? normalizePositiveDuration(existing?.durationSeconds);
+      const merged: VideoPreviewMedia = {
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+        ...(posterUrl ? { posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      };
+      await storage.set({ [previewKey]: merged });
+    });
+  }
+
+  async getTabPreview(tabId: number): Promise<VideoPreviewMedia | undefined> {
+    if (tabId < 0) {
+      return undefined;
+    }
+    const previewKey = this.previewKey(tabId);
+    return this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(previewKey);
+      const raw = stored[previewKey];
+      if (!raw || typeof raw !== 'object') {
+        return undefined;
+      }
+      const candidate = raw as VideoPreviewMedia;
+      const durationSeconds = normalizePositiveDuration(candidate.durationSeconds);
+      if (!candidate.thumbnailDataUrl && !candidate.posterUrl && durationSeconds === undefined) {
+        return undefined;
+      }
+      return {
+        ...(candidate.thumbnailDataUrl ? { thumbnailDataUrl: candidate.thumbnailDataUrl } : {}),
+        ...(candidate.posterUrl ? { posterUrl: candidate.posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      };
     });
   }
 

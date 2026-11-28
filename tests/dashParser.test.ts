@@ -279,4 +279,50 @@ describe('dashParser', () => {
 
     expect(() => buildDashTrackPlan(drmMpd, BASE_URL, 'v1')).toThrow(/DRM/i);
   });
+
+  it('parses ISO-8601 MPD@mediaPresentationDuration into durationSeconds', () => {
+    const mpdMinutesSeconds = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT4M43.2S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" timescale="1000" duration="2000" startNumber="1"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(inspectDashManifest(mpdMinutesSeconds, BASE_URL).durationSeconds).toBe(283.2);
+
+    const mpdHours = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1H2M3S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" timescale="1000" duration="2000" startNumber="1"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(inspectDashManifest(mpdHours, BASE_URL).durationSeconds).toBe(3723);
+
+    const mpdDays = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="P0DT0H1M30.5S" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" timescale="1000" duration="2000" startNumber="1"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(inspectDashManifest(mpdDays, BASE_URL).durationSeconds).toBe(90.5);
+
+    const mpdNoDuration = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" minBufferTime="PT2S">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.4d401f">
+      <SegmentTemplate initialization="init.mp4" media="seg-$Number$.m4s" timescale="1000" duration="2000" startNumber="1"/>
+      <Representation id="v1" bandwidth="2000000" width="1280" height="720"/>
+    </AdaptationSet>
+  </Period>
+</MPD>`;
+    expect(inspectDashManifest(mpdNoDuration, BASE_URL).durationSeconds).toBeUndefined();
+  });
 });

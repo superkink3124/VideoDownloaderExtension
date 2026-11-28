@@ -2,7 +2,12 @@ import {
   classifyMediaCandidate,
   normalizeMediaUrl,
 } from '../shared/mediaClassifier';
-import type { MediaItem, RuntimeMessage } from '../shared/types';
+import type {
+  MediaItem,
+  PageMediaEntry,
+  RuntimeMessage,
+  VideoPreviewMedia,
+} from '../shared/types';
 import { DownloadCoordinator } from './downloader';
 import { HeaderRuleManager } from './headerRules';
 import { createSniffer } from './sniffer';
@@ -35,8 +40,62 @@ function extractOrigin(rawUrl?: string): string | undefined {
   }
 }
 
+function isYouTubeHostUrl(rawUrl?: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    return /(?:^|\.)youtube\.com$/i.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function hasPreviewData(preview?: VideoPreviewMedia): boolean {
+  if (!preview) {
+    return false;
+  }
+  return Boolean(
+    preview.thumbnailDataUrl ||
+      preview.posterUrl ||
+      (typeof preview.durationSeconds === 'number' &&
+        Number.isFinite(preview.durationSeconds) &&
+        preview.durationSeconds > 0),
+  );
+}
+
+function buildPreviewByUrlMap(
+  entries?: PageMediaEntry[],
+): Map<string, VideoPreviewMedia> {
+  const map = new Map<string, VideoPreviewMedia>();
+  for (const entry of entries ?? []) {
+    if (!entry?.url) {
+      continue;
+    }
+    const normalized = normalizeMediaUrl(entry.url);
+    const existing = map.get(normalized);
+    const thumbnailDataUrl =
+      entry.thumbnailDataUrl || existing?.thumbnailDataUrl;
+    const posterUrl = entry.posterUrl || existing?.posterUrl;
+    const durationSeconds =
+      typeof entry.durationSeconds === 'number' &&
+      Number.isFinite(entry.durationSeconds) &&
+      entry.durationSeconds > 0
+        ? entry.durationSeconds
+        : existing?.durationSeconds;
+    if (thumbnailDataUrl || posterUrl || durationSeconds !== undefined) {
+      map.set(normalized, {
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+        ...(posterUrl ? { posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      });
+    }
+  }
+  return map;
 }
 
 function sendErrorResponse(
@@ -46,7 +105,16 @@ function sendErrorResponse(
   sendResponse({ ok: false, error: toErrorMessage(error) });
 }
 
-export function setupBackground(chromeApi: typeof chrome = chrome) {
+export interface BackgroundRuntimeDeps {
+  tabs?: {
+    sendMessage?: (tabId: number, message: RuntimeMessage) => Promise<unknown>;
+  };
+}
+
+export function setupBackground(
+  chromeApi: typeof chrome = chrome,
+  deps?: BackgroundRuntimeDeps,
+) {
   const tabState = new TabStateStore({
     storage: chromeApi.storage.session,
     action: chromeApi.action,
@@ -96,9 +164,31 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
     tabState,
     jobState,
     headerRules,
+    storage: chromeApi.storage.session,
     runtime: chromeApi.runtime,
     offscreen: chromeApi.offscreen,
     downloads: chromeApi.downloads,
+  });
+
+  const sendTabMessage =
+    deps?.tabs?.sendMessage ??
+    (chromeApi.tabs?.sendMessage
+      ? (tabId: number, message: RuntimeMessage) =>
+          chromeApi.tabs.sendMessage(tabId, message)
+      : undefined);
+
+  const activePopupPreviewPorts = new Set<chrome.runtime.Port>();
+  chromeApi.runtime.onConnect?.addListener((port) => {
+    if (port?.name !== 'popup-preview') {
+      return;
+    }
+    activePopupPreviewPorts.add(port);
+    port.onDisconnect?.addListener(() => {
+      activePopupPreviewPorts.delete(port);
+      if (activePopupPreviewPorts.size === 0) {
+        void coordinator.stopAllPreviews().catch(() => undefined);
+      }
+    });
   });
 
   chromeApi.webRequest.onBeforeSendHeaders.addListener(
@@ -178,11 +268,29 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         }
 
         void (async () => {
+          let updated = false;
           if (sender.tab?.url) {
-            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+            if (await tabState.handleTabUrlChange(tabId, sender.tab.url)) {
+              updated = true;
+            }
           }
-          if (msg.title) {
-            await tabState.updateTabTitle(tabId, msg.title);
+          const isYoutubeSender =
+            Boolean(sender.tab?.url || sender.url) &&
+            (!sender.tab?.url || isYouTubeHostUrl(sender.tab.url)) &&
+            (!sender.url || isYouTubeHostUrl(sender.url));
+          const yt = isYoutubeSender ? msg.youtubeData : undefined;
+
+          const effectiveTitle = msg.title || yt?.title || '';
+          if (effectiveTitle) {
+            await tabState.updateTabTitle(tabId, effectiveTitle);
+          }
+
+          const previewByUrl = buildPreviewByUrlMap(msg.entries);
+          const candidateUrls = new Set<string>(msg.urls);
+          for (const entry of msg.entries ?? []) {
+            if (entry?.url) {
+              candidateUrls.add(entry.url);
+            }
           }
 
           const referer = sender.tab?.url;
@@ -190,12 +298,13 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           const now = Date.now();
           const newItems: MediaItem[] = [];
 
-          for (const rawUrl of msg.urls) {
+          for (const rawUrl of candidateUrls) {
             const classified = classifyMediaCandidate({ url: rawUrl });
             if (!classified) {
               continue;
             }
             const normalizedUrl = normalizeMediaUrl(rawUrl);
+            const preview = previewByUrl.get(normalizedUrl);
             newItems.push({
               id: createDomMediaItemId(tabId, normalizedUrl),
               tabId,
@@ -204,16 +313,138 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
               mimeType: classified.mimeType,
               extension: classified.extension,
               sizeBytes: classified.totalSizeBytes,
-              title: msg.title || undefined,
+              ...(preview?.durationSeconds !== undefined
+                ? { durationSeconds: preview.durationSeconds }
+                : {}),
+              title: effectiveTitle || undefined,
               referer,
               origin,
               detectedAt: now,
               source: 'dom',
+              ...(preview?.thumbnailDataUrl
+                ? { thumbnailDataUrl: preview.thumbnailDataUrl }
+                : {}),
+              ...(preview?.posterUrl ? { posterUrl: preview.posterUrl } : {}),
             });
           }
 
+          const ytVideoId = yt?.videoId?.trim();
+          if (yt && ytVideoId) {
+            const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytVideoId)}`;
+            const ytThumb = yt.thumbnailUrl?.trim();
+            const isDataThumb = Boolean(ytThumb && /^data:image\//i.test(ytThumb));
+            const isHttpThumb = Boolean(ytThumb && /^https?:\/\//i.test(ytThumb));
+            const ytDuration =
+              typeof yt.durationSeconds === 'number' &&
+              Number.isFinite(yt.durationSeconds) &&
+              yt.durationSeconds > 0
+                ? yt.durationSeconds
+                : undefined;
+
+            newItems.push({
+              id: `yt:${ytVideoId}`,
+              tabId,
+              url: watchUrl,
+              kind: 'youtube',
+              extension: 'mp4',
+              ...(ytDuration !== undefined ? { durationSeconds: ytDuration } : {}),
+              title: yt.title || effectiveTitle || undefined,
+              referer,
+              origin,
+              detectedAt: now,
+              source: 'dom',
+              ...(isDataThumb ? { thumbnailDataUrl: ytThumb } : {}),
+              ...(isHttpThumb ? { posterUrl: ytThumb } : {}),
+              youtubeVariants: yt.variants,
+              cipheredOnly: yt.cipheredOnly,
+            });
+          }
+
+          const previewToSave: VideoPreviewMedia | undefined = hasPreviewData(
+            msg.pagePreview,
+          )
+            ? msg.pagePreview
+            : yt && (yt.thumbnailUrl || yt.durationSeconds !== undefined)
+              ? {
+                  ...(yt.thumbnailUrl && /^https?:\/\//i.test(yt.thumbnailUrl)
+                    ? { posterUrl: yt.thumbnailUrl }
+                    : {}),
+                  ...(yt.durationSeconds !== undefined
+                    ? { durationSeconds: yt.durationSeconds }
+                    : {}),
+                }
+              : undefined;
+
+          if (hasPreviewData(previewToSave)) {
+            await tabState.setTabPreview(tabId, previewToSave!);
+            updated = true;
+          }
           if (newItems.length > 0) {
             await tabState.addMediaItems(tabId, newItems);
+            updated = true;
+          }
+          if (updated) {
+            notifyPopupTabUpdated(tabId);
+          }
+          sendResponse({ ok: true });
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'PAGE_PREVIEW_UPDATED': {
+        const tabId = sender.tab?.id;
+        if (typeof tabId !== 'number' || tabId < 0) {
+          return false;
+        }
+        void (async () => {
+          let updated = false;
+          if (sender.tab?.url) {
+            if (await tabState.handleTabUrlChange(tabId, sender.tab.url)) {
+              updated = true;
+            }
+          }
+
+          if (hasPreviewData(msg.pagePreview)) {
+            await tabState.setTabPreview(tabId, msg.pagePreview);
+            updated = true;
+          }
+
+          const previewByUrl = buildPreviewByUrlMap(msg.entries);
+          if (previewByUrl.size > 0) {
+            const existingItems = await tabState.getTabItems(tabId);
+            const itemsToUpdate: MediaItem[] = [];
+            for (const existing of existingItems) {
+              const preview = previewByUrl.get(normalizeMediaUrl(existing.url));
+              if (!preview) {
+                continue;
+              }
+              const nextThumb =
+                preview.thumbnailDataUrl || existing.thumbnailDataUrl;
+              const nextPoster = preview.posterUrl || existing.posterUrl;
+              const nextDuration =
+                preview.durationSeconds !== undefined
+                  ? preview.durationSeconds
+                  : existing.durationSeconds;
+              if (
+                nextThumb !== existing.thumbnailDataUrl ||
+                nextPoster !== existing.posterUrl ||
+                nextDuration !== existing.durationSeconds
+              ) {
+                itemsToUpdate.push({
+                  ...existing,
+                  ...(nextThumb ? { thumbnailDataUrl: nextThumb } : {}),
+                  ...(nextPoster ? { posterUrl: nextPoster } : {}),
+                  ...(nextDuration !== undefined ? { durationSeconds: nextDuration } : {}),
+                });
+              }
+            }
+            if (itemsToUpdate.length > 0) {
+              await tabState.addMediaItems(tabId, itemsToUpdate);
+              updated = true;
+            }
+          }
+
+          if (updated) {
             notifyPopupTabUpdated(tabId);
           }
           sendResponse({ ok: true });
@@ -228,7 +459,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         }
         void (async () => {
           if (sender.tab?.url) {
-            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+            await tabState.handleTabUrlChange(tabId, sender.tab.url);
           }
           await tabState.updateTabTitle(tabId, msg.title);
           sendResponse({ ok: true });
@@ -241,9 +472,10 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           tabState.getTabItems(msg.tabId),
           coordinator.getTabJobs(msg.tabId),
           tabState.getTabTitle(msg.tabId),
+          tabState.getTabPreview(msg.tabId),
         ])
-          .then(([items, jobs, title]) => {
-            sendResponse({ items, jobs, title });
+          .then(([items, jobs, title, preview]) => {
+            sendResponse({ items, jobs, title, preview });
           })
           .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
@@ -288,6 +520,48 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           .cancelDownload(msg.jobId)
           .then(() => sendResponse({ ok: true }))
           .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'START_PREVIEW': {
+        void coordinator
+          .startPreview(msg.tabId, msg.itemId, msg.extraUrls)
+          .then((result) => sendResponse({ ok: true, ...result }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'ENSURE_PREVIEW_HEADER_RULES': {
+        void coordinator
+          .ensurePreviewHeaderRules(msg.previewId, msg.urls)
+          .then(() => sendResponse({ ok: true }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'STOP_PREVIEW': {
+        void coordinator
+          .stopPreview(msg.previewId)
+          .then(() => sendResponse({ ok: true }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'FOCUS_PAGE_VIDEO': {
+        void (async () => {
+          if (!sendTabMessage) {
+            sendResponse({ ok: false, error: 'Tab messaging unavailable.' });
+            return;
+          }
+          const result = await sendTabMessage(msg.tabId, {
+            type: 'CONTENT_FOCUS_VIDEO',
+            target: 'content',
+            ...(msg.url !== undefined ? { url: msg.url } : {}),
+          });
+          sendResponse(
+            result && typeof result === 'object' ? result : { ok: true },
+          );
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 

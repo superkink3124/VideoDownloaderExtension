@@ -723,9 +723,10 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('My Cool Video.mp4');
-    expect(result.bytes.byteLength).toBeGreaterThan(0);
+    const assembled = concatArrays(...result.chunks);
+    expect(assembled.byteLength).toBeGreaterThan(0);
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(assembled);
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
 
@@ -790,7 +791,7 @@ describe('downloadAndAssembleStream', () => {
       expect.arrayContaining([videoListUrl, audioListUrl, vSegUrl, aSegUrl]),
     );
     expect(result.mimeType).toBe('video/mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
   });
@@ -861,7 +862,7 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('Encrypted Stream.mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
   });
 
@@ -917,7 +918,7 @@ describe('downloadAndAssembleStream', () => {
     const initCalls = fetchMock.mock.calls.filter(([req]) => req === initUrl);
     expect(initCalls).toHaveLength(1);
     expect(result.mimeType).toBe('video/mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
   });
 
@@ -1004,7 +1005,7 @@ describe('downloadAndAssembleStream', () => {
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('DASH Merge.mp4');
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
     expectMonotonicProgress(progressEvents);
@@ -1045,7 +1046,7 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/webm');
     expect(result.filename).toBe('WebM Lecture.webm');
-    expect(result.bytes).toEqual(concatArrays(initBytes, seg1Bytes, seg2Bytes));
+    expect(concatArrays(...result.chunks)).toEqual(concatArrays(initBytes, seg1Bytes, seg2Bytes));
   });
 
   it('rejects cleanly with AbortError when cancelled via AbortController', async () => {
@@ -1085,6 +1086,222 @@ describe('downloadAndAssembleStream', () => {
         fetchImpl: fetchMock,
       }),
     ).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('forwards byte-ranges for HLS segments and EXT-X-MAP init sections and keys initCache by initUrl+byterange', async () => {
+    const playlistUrl = 'https://cdn.example.com/byterange/prog.m3u8';
+    const mediaFileUrl = 'https://cdn.example.com/byterange/stream.mp4';
+
+    const init0 = makeFmp4InitSegment({ kind: 'video', trackId: 1, timescale: 90000 });
+    const vSample0 = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x65, 0xaa, 0xbb, 0xcc]);
+    const vSample1 = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x41, 0xdd, 0xee, 0xff]);
+    const seg0 = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 1,
+      baseMediaDecodeTime: 0,
+      samples: [{ data: vSample0, duration: 3000, isSync: true }],
+    });
+    const init1 = makeFmp4InitSegment({ kind: 'video', trackId: 1, timescale: 90000 });
+    const seg1 = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 2,
+      baseMediaDecodeTime: 3000,
+      samples: [{ data: vSample1, duration: 3000, isSync: false }],
+    });
+
+    const combinedFile = concatArrays(init0, seg0, init1, seg1);
+    const init0Start = 0;
+    const init0Len = init0.byteLength;
+    const seg0Start = init0Len;
+    const seg0Len = seg0.byteLength;
+    const init1Start = seg0Start + seg0Len;
+    const init1Len = init1.byteLength;
+    const seg1Start = init1Start + init1Len;
+    const seg1Len = seg1.byteLength;
+
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:4',
+      `#EXT-X-MAP:URI="stream.mp4",BYTERANGE="${init0Len}@${init0Start}"`,
+      '#EXTINF:2.0,',
+      `#EXT-X-BYTERANGE:${seg0Len}@${seg0Start}`,
+      'stream.mp4',
+      `#EXT-X-MAP:URI="stream.mp4",BYTERANGE="${init1Len}@${init1Start}"`,
+      '#EXTINF:2.0,',
+      `#EXT-X-BYTERANGE:${seg1Len}@${seg1Start}`,
+      'stream.mp4',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const requestedRanges: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = getFetchUrl(input);
+      if (url === playlistUrl) {
+        return new Response(playlist, { status: 200 });
+      }
+      if (url === mediaFileUrl) {
+        const headers = new Headers(init?.headers);
+        const rangeHeader = headers.get('Range');
+        if (!rangeHeader) {
+          return new Response('Missing Range', { status: 400 });
+        }
+        requestedRanges.push(rangeHeader);
+        const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+        if (!m) {
+          return new Response('Invalid Range', { status: 400 });
+        }
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const slice = combinedFile.subarray(start, end + 1);
+        return new Response(new Uint8Array(slice), { status: 206 });
+      }
+      return new Response('Not Found', { status: 404 });
+    });
+
+    const result = await downloadAndAssembleStream({
+      jobId: 'job-hls-byterange',
+      url: playlistUrl,
+      kind: 'hls',
+      title: 'Byterange Stream',
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      fetchImpl: fetchMock,
+    });
+
+    expect(requestedRanges).toContain(`bytes=${init0Start}-${init0Start + init0Len - 1}`);
+    expect(requestedRanges).toContain(`bytes=${init1Start}-${init1Start + init1Len - 1}`);
+    expect(requestedRanges).toContain(`bytes=${seg0Start}-${seg0Start + seg0Len - 1}`);
+    expect(requestedRanges).toContain(`bytes=${seg1Start}-${seg1Start + seg1Len - 1}`);
+    expect(requestedRanges).toHaveLength(4);
+
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
+    expect(parsed.getInfo().videoTracks).toHaveLength(1);
+    expect(parsed.getInfo().videoTracks[0].nb_samples).toBe(2);
+    expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample0));
+    expect(Array.from(parsed.getTrackSample(1, 1).data ?? [])).toEqual(Array.from(vSample1));
+  });
+
+  it('supports kind: youtube paired video+audio adaptive MP4 downloads and merges into MP4 with sound', async () => {
+    const watchUrl = 'https://www.youtube.com/watch?v=test123';
+    const video720Url = 'https://rr1.googlevideo.com/videoplayback?itag=136';
+    const video1080Url = 'https://rr1.googlevideo.com/videoplayback?itag=137';
+    const audioUrl = 'https://rr1.googlevideo.com/videoplayback?itag=140';
+
+    const vInit = makeFmp4InitSegment({ kind: 'video', trackId: 1, timescale: 90000 });
+    const vSample = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x65, 0x10, 0x20, 0x30]);
+    const vSeg = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 1,
+      baseMediaDecodeTime: 0,
+      samples: [{ data: vSample, duration: 3000, isSync: true }],
+    });
+    const videoFile = concatArrays(vInit, vSeg);
+
+    const aInit = makeFmp4InitSegment({ kind: 'audio', trackId: 1, timescale: 48000 });
+    const aSample = new Uint8Array([0x44, 0x55, 0x66, 0x77]);
+    const aSeg = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 1,
+      baseMediaDecodeTime: 0,
+      samples: [{ data: aSample, duration: 1024, isSync: true }],
+    });
+    const audioFile = concatArrays(aInit, aSeg);
+
+    const fetchMock = createRouteFetch({
+      [video1080Url]: videoFile,
+      [audioUrl]: audioFile,
+    });
+
+    const ensured: string[] = [];
+    const progressEvents: Array<Omit<DownloadProgress, 'itemId' | 'tabId'>> = [];
+
+    // Pass unsorted variants to ensure highest supported is selected when variantId is omitted
+    const result = await downloadAndAssembleStream({
+      jobId: 'job-yt-paired',
+      url: watchUrl,
+      kind: 'youtube',
+      title: 'YouTube Demo',
+      variants: [
+        {
+          id: 'yt-720',
+          label: '720p',
+          width: 1280,
+          height: 720,
+          bandwidth: 1500000,
+          container: 'fmp4',
+          url: video720Url,
+          audioUrl,
+          hasAudio: true,
+          supported: true,
+        },
+        {
+          id: 'yt-1080',
+          label: '1080p',
+          width: 1920,
+          height: 1080,
+          bandwidth: 3500000,
+          container: 'fmp4',
+          url: video1080Url,
+          audioUrl,
+          hasAudio: true,
+          supported: true,
+        },
+      ],
+      ensureHeaderRules: async (urls) => {
+        ensured.push(...urls);
+      },
+      signal: new AbortController().signal,
+      onProgress: (p) => progressEvents.push(p),
+      fetchImpl: fetchMock,
+    });
+
+    expect(fetchMock.mock.calls.map(([u]) => getFetchUrl(u))).not.toContain(watchUrl);
+    expect(ensured).toEqual(expect.arrayContaining([video1080Url, audioUrl]));
+    expect(result.mimeType).toBe('video/mp4');
+    expect(result.filename).toBe('YouTube Demo.mp4');
+
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
+    expect(parsed.getInfo().videoTracks).toHaveLength(1);
+    expect(parsed.getInfo().audioTracks).toHaveLength(1);
+    expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample));
+    expect(Array.from(parsed.getTrackSample(2, 0).data ?? [])).toEqual(Array.from(aSample));
+    expectMonotonicProgress(progressEvents);
+  });
+
+  it('supports kind: youtube single muxed URL without remuxing', async () => {
+    const muxedUrl = 'https://rr2.googlevideo.com/videoplayback?itag=18';
+    const muxedBytes = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+    const fetchMock = createRouteFetch({ [muxedUrl]: muxedBytes });
+    const progressEvents: Array<Omit<DownloadProgress, 'itemId' | 'tabId'>> = [];
+
+    const result = await downloadAndAssembleStream({
+      jobId: 'job-yt-muxed',
+      url: 'https://www.youtube.com/watch?v=muxed1',
+      kind: 'youtube',
+      variantId: 'yt-360',
+      title: 'YouTube Muxed',
+      variants: [
+        {
+          id: 'yt-360',
+          label: '360p',
+          width: 640,
+          height: 360,
+          container: 'fmp4',
+          url: muxedUrl,
+          hasAudio: true,
+          supported: true,
+        },
+      ],
+      signal: new AbortController().signal,
+      onProgress: (p) => progressEvents.push(p),
+      fetchImpl: fetchMock,
+    });
+
+    expect(result.mimeType).toBe('video/mp4');
+    expect(result.filename).toBe('YouTube Muxed.mp4');
+    expect(concatArrays(...result.chunks)).toEqual(muxedBytes);
+    expect(progressEvents.some((e) => e.status === 'downloading')).toBe(true);
   });
 });
 
@@ -1231,6 +1448,175 @@ describe('offscreen message handler', () => {
     expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:chrome-extension://test/job-1');
   });
 
+  it('keeps OFFSCREEN_REVOKE_BLOB and OFFSCREEN_CANCEL_DOWNLOAD open until OPFS cleanup completes', async () => {
+    const playlistUrl = 'https://cdn.example.com/offscreen-opfs-sync/prog.m3u8';
+    const segUrl = 'https://cdn.example.com/offscreen-opfs-sync/seg0.ts';
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:2.0,',
+      'seg0.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      createRouteFetch({
+        [playlistUrl]: playlist,
+        [segUrl]: buildValidTsSegment({ startPts: 0 }),
+      }),
+    );
+
+    const sentMessages: RuntimeMessage[] = [];
+    vi.stubGlobal('chrome', {
+      runtime: {
+        sendMessage: vi.fn(async (msg: RuntimeMessage) => {
+          sentMessages.push(msg);
+          return undefined;
+        }),
+        onMessage: { addListener: vi.fn() },
+      },
+    });
+
+    const OriginalBlob = globalThis.Blob;
+    class RangeThrowingVideoBlob extends OriginalBlob {
+      constructor(parts?: BlobPart[], options?: BlobPropertyBag) {
+        super(parts, options);
+        if (options?.type === 'video/mp4') {
+          throw new RangeError('Blob range exceeded');
+        }
+      }
+    }
+    vi.stubGlobal('Blob', RangeThrowingVideoBlob as unknown as typeof Blob);
+
+    let resolveRemove!: () => void;
+    const removeDone = new Promise<void>((res) => {
+      resolveRemove = res;
+    });
+    const removeEntry = vi.fn(() => removeDone);
+    const mockFile = new OriginalBlob([new Uint8Array([1, 2, 3, 4])]);
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: vi.fn().mockResolvedValue({
+          getFileHandle: vi.fn().mockResolvedValue({
+            createWritable: vi.fn().mockResolvedValue({
+              write: vi.fn().mockResolvedValue(undefined),
+              close: vi.fn().mockResolvedValue(undefined),
+            }),
+            getFile: vi.fn().mockResolvedValue(mockFile),
+          }),
+          removeEntry,
+        }),
+      },
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:chrome-extension://test/opfs-1');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_START_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-revoke-job',
+        itemId: 'item-opfs-1',
+        tabId: 42,
+        url: playlistUrl,
+        kind: 'hls',
+        title: 'OPFS Revoke Test',
+      } satisfies RuntimeMessage,
+      {},
+      vi.fn(),
+    );
+
+    await vi.waitFor(() => {
+      expect(sentMessages.some((m) => m.type === 'OFFSCREEN_BLOB_READY')).toBe(true);
+    });
+
+    const revokeResponse = vi.fn();
+    const revokeKeepOpen = handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_REVOKE_BLOB',
+        target: 'offscreen',
+        jobId: 'opfs-revoke-job',
+      } satisfies RuntimeMessage,
+      {},
+      revokeResponse,
+    );
+    expect(revokeKeepOpen).toBe(true);
+    expect(removeEntry).toHaveBeenCalledWith('vde-opfs-revoke-job.tmp');
+    expect(revokeResponse).not.toHaveBeenCalled();
+
+    resolveRemove();
+    await vi.waitFor(() => {
+      expect(revokeResponse).toHaveBeenCalledWith({ ok: true });
+    });
+
+    // Now verify OFFSCREEN_CANCEL_DOWNLOAD mid-OPFS-write waits for cleanup before responding.
+    let writeStartedResolve!: () => void;
+    const writeStarted = new Promise<void>((res) => {
+      writeStartedResolve = res;
+    });
+    let allowWriteResolve!: () => void;
+    const allowWrite = new Promise<void>((res) => {
+      allowWriteResolve = res;
+    });
+    const abortWritable = vi.fn().mockResolvedValue(undefined);
+    const removeCancelEntry = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: vi.fn().mockResolvedValue({
+          getFileHandle: vi.fn().mockResolvedValue({
+            createWritable: vi.fn().mockResolvedValue({
+              write: vi.fn(async () => {
+                writeStartedResolve();
+                await allowWrite;
+              }),
+              abort: abortWritable,
+              close: vi.fn().mockResolvedValue(undefined),
+            }),
+          }),
+          removeEntry: removeCancelEntry,
+        }),
+      },
+    });
+
+    handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_START_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-cancel-job',
+        itemId: 'item-opfs-2',
+        tabId: 42,
+        url: playlistUrl,
+        kind: 'hls',
+        title: 'OPFS Cancel Test',
+      } satisfies RuntimeMessage,
+      {},
+      vi.fn(),
+    );
+
+    await writeStarted;
+    const cancelResponse = vi.fn();
+    const cancelKeepOpen = handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_CANCEL_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-cancel-job',
+      } satisfies RuntimeMessage,
+      {},
+      cancelResponse,
+    );
+    expect(cancelKeepOpen).toBe(true);
+    expect(cancelResponse).not.toHaveBeenCalled();
+
+    allowWriteResolve();
+    await vi.waitFor(() => {
+      expect(cancelResponse).toHaveBeenCalledWith({ ok: true });
+    });
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+    expect(removeCancelEntry).toHaveBeenCalledWith('vde-opfs-cancel-job.tmp');
+    expect(sentMessages.some((m) => m.type === 'OFFSCREEN_JOB_ERROR')).toBe(false);
+  });
+
   it('handles OFFSCREEN_CANCEL_DOWNLOAD cleanly without emitting OFFSCREEN_JOB_ERROR', async () => {
     const playlistUrl = 'https://cdn.example.com/offscreen-cancel/prog.m3u8';
     const segUrl = 'https://cdn.example.com/offscreen-cancel/seg0.ts';
@@ -1361,5 +1747,85 @@ describe('offscreen message handler', () => {
       target: 'background',
       jobId: 'offscreen-err-job',
     });
+  });
+
+  it('handles OFFSCREEN_START_DOWNLOAD with kind: youtube and forwards variants', async () => {
+    const vUrl = 'https://rr3.googlevideo.com/videoplayback?itag=137';
+    const aUrl = 'https://rr3.googlevideo.com/videoplayback?itag=140';
+    const vInit = makeFmp4InitSegment({ kind: 'video', trackId: 1, timescale: 90000 });
+    const vSeg = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 1,
+      baseMediaDecodeTime: 0,
+      samples: [{ data: new Uint8Array([0, 0, 0, 2, 0x65, 0x01]), duration: 3000, isSync: true }],
+    });
+    const aInit = makeFmp4InitSegment({ kind: 'audio', trackId: 1, timescale: 48000 });
+    const aSeg = makeFmp4MediaSegment({
+      trackId: 1,
+      sequenceNumber: 1,
+      baseMediaDecodeTime: 0,
+      samples: [{ data: new Uint8Array([0x11, 0x22]), duration: 1024, isSync: true }],
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      createRouteFetch({
+        [vUrl]: concatArrays(vInit, vSeg),
+        [aUrl]: concatArrays(aInit, aSeg),
+      }),
+    );
+
+    const sentMessages: RuntimeMessage[] = [];
+    vi.stubGlobal('chrome', {
+      runtime: {
+        sendMessage: vi.fn(async (msg: RuntimeMessage) => {
+          sentMessages.push(msg);
+          return undefined;
+        }),
+        onMessage: { addListener: vi.fn() },
+      },
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:chrome-extension://test/yt-1');
+
+    handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_START_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'offscreen-yt-1',
+        itemId: 'item-yt',
+        tabId: 11,
+        url: 'https://www.youtube.com/watch?v=off1',
+        kind: 'youtube',
+        variantId: 'yt-1080',
+        variants: [
+          {
+            id: 'yt-1080',
+            label: '1080p',
+            height: 1080,
+            container: 'fmp4',
+            url: vUrl,
+            audioUrl: aUrl,
+            hasAudio: true,
+            supported: true,
+          },
+        ],
+        title: 'YT Offscreen',
+      } satisfies RuntimeMessage,
+      {},
+      vi.fn(),
+    );
+
+    await vi.waitFor(() => {
+      expect(sentMessages.some((m) => m.type === 'OFFSCREEN_BLOB_READY')).toBe(true);
+    });
+
+    expect(sentMessages.find((m) => m.type === 'OFFSCREEN_BLOB_READY')).toEqual({
+      type: 'OFFSCREEN_BLOB_READY',
+      target: 'background',
+      jobId: 'offscreen-yt-1',
+      blobUrl: 'blob:chrome-extension://test/yt-1',
+      filename: 'YT Offscreen.mp4',
+    });
+    expect(sentMessages.some((m) => m.type === 'OFFSCREEN_JOB_ERROR')).toBe(false);
   });
 });

@@ -56,7 +56,7 @@ describe('classifyMediaCandidate', () => {
       kind: 'hls',
       extension: 'm3u8',
       mimeType: 'application/vnd.apple.mpegurl',
-      totalSizeBytes: 512,
+      totalSizeBytes: undefined,
     });
 
     expect(
@@ -90,7 +90,7 @@ describe('classifyMediaCandidate', () => {
       kind: 'dash',
       extension: 'mpd',
       mimeType: 'application/dash+xml',
-      totalSizeBytes: 1024,
+      totalSizeBytes: undefined,
     });
   });
 

@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "vite build && vite build --config vite.content.config.ts",
+    "build": "vite build && vite build --config vite.content.config.ts && vite build --config vite.youtube.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "hls.js": "^1.7.4",
     "m3u8-parser": "^7.2.1",
     "mp4box": "^2.6.0",
     "mpd-parser": "^1.4.1",

@@ -41,3 +41,9 @@ declare module 'mux.js' {
     }
   }
 }
+
+declare module 'hls.js/light' {
+  import Hls from 'hls.js';
+  export * from 'hls.js';
+  export default Hls;
+}

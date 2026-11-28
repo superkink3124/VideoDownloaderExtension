@@ -33,7 +33,7 @@ describe('MV3 build output', () => {
       content_security_policy?: unknown;
       background?: { service_worker?: string; type?: string };
       action?: { default_popup?: string };
-      content_scripts?: Array<{ js?: string[] }>;
+      content_scripts?: Array<{ matches?: string[]; js?: string[]; world?: string }>;
     };
 
     expect(manifest.manifest_version).toBe(3);
@@ -54,6 +54,13 @@ describe('MV3 build output', () => {
     expect(manifest.background?.type).toBe('module');
     expect(manifest.action?.default_popup).toBe('popup.html');
     expect(manifest.content_scripts?.[0]?.js).toContain('content.js');
+    expect(manifest.content_scripts).toContainEqual(
+      expect.objectContaining({
+        matches: ['*://*.youtube.com/*'],
+        js: ['youtube-main.js'],
+        world: 'MAIN',
+      }),
+    );
   });
 
   it('emits all required entry scripts, html pages, stylesheet, and valid PNG icons', () => {
@@ -61,6 +68,7 @@ describe('MV3 build output', () => {
       'background.js',
       'offscreen.js',
       'content.js',
+      'youtube-main.js',
       'popup.js',
       'popup.css',
       'popup.html',
@@ -82,13 +90,15 @@ describe('MV3 build output', () => {
     }
   });
 
-  it('bundles content.js as a self-contained IIFE without static import or export statements', () => {
-    const contentJs = readFileSync(resolve(distDir, 'content.js'), 'utf8');
+  it('bundles content.js and youtube-main.js as self-contained IIFEs without static import or export statements', () => {
     const staticImportRe = /(?:^|[\n;])\s*import(?:\s|[{*'"])/;
     const staticExportRe = /(?:^|[\n;])\s*export(?:\s|[{*'"])/;
 
-    expect(contentJs).not.toMatch(staticImportRe);
-    expect(contentJs).not.toMatch(staticExportRe);
+    for (const fileName of ['content.js', 'youtube-main.js']) {
+      const js = readFileSync(resolve(distDir, fileName), 'utf8');
+      expect(js, `${fileName} should not contain static import`).not.toMatch(staticImportRe);
+      expect(js, `${fileName} should not contain static export`).not.toMatch(staticExportRe);
+    }
 
     // Ensure minified ESM import/export forms are also detected by the regexes
     expect('import{a}from"b"').toMatch(staticImportRe);

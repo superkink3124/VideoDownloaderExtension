@@ -101,6 +101,101 @@ describe('hlsParser', () => {
       expect(result.variants).toEqual([]);
       expect(result.error).toMatch(/DRM/i);
     });
+
+    it('parses #EXT-X-MEDIA:TYPE=AUDIO without NAME and falls back DEFAULT=YES -> AUTOSELECT=YES -> first URI when AUDIO is absent', () => {
+      const namelessGroupMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-nameless",URI="audio/nameless.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720,AUDIO="aud-nameless"',
+        'video.m3u8',
+      ].join('\n');
+      const namelessRes = inspectHlsManifest(namelessGroupMaster, BASE_URL);
+      expect(namelessRes.variants[0].audioUrl).toBe(
+        'https://cdn.example.com/videos/stream/audio/nameless.m3u8',
+      );
+
+      const autoselectMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g1",URI="audio/first.m3u8"',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g2",AUTOSELECT=YES,URI="audio/auto.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720',
+        'video.m3u8',
+      ].join('\n');
+      const autoRes = inspectHlsManifest(autoselectMaster, BASE_URL);
+      expect(autoRes.variants[0].audioUrl).toBe(
+        'https://cdn.example.com/videos/stream/audio/auto.m3u8',
+      );
+
+      const firstOnlyMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g1",URI="audio/only.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720',
+        'video.m3u8',
+      ].join('\n');
+      const firstRes = inspectHlsManifest(firstOnlyMaster, BASE_URL);
+      expect(firstRes.variants[0].audioUrl).toBe(
+        'https://cdn.example.com/videos/stream/audio/only.m3u8',
+      );
+
+      const defaultPriorityMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g1",AUTOSELECT=YES,URI="audio/auto.m3u8"',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g2",DEFAULT=YES,URI="audio/default.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720',
+        'video.m3u8',
+      ].join('\n');
+      const defaultRes = inspectHlsManifest(defaultPriorityMaster, BASE_URL);
+      expect(defaultRes.variants[0].audioUrl).toBe(
+        'https://cdn.example.com/videos/stream/audio/default.m3u8',
+      );
+    });
+
+    it('populates hasAudio on variants and manifest result based on codecs and paired audioUrl', () => {
+      const videoOnlyMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS="avc1.640028"',
+        '1080p.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1440x810,CODECS="hvc1.1.6.L120.90"',
+        '810p.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="vp09.00.10.08"',
+        '720p.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="av01.0.04M.08"',
+        '360p.m3u8',
+      ].join('\n');
+      const videoOnly = inspectHlsManifest(videoOnlyMaster, BASE_URL);
+      expect(videoOnly.hasAudio).toBe(false);
+      expect(videoOnly.variants.map((v) => v.hasAudio)).toEqual([false, false, false, false]);
+
+      const mixedNoMediaGroupMaster = [
+        '#EXTM3U',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="avc1.4d401f,mp4a.40.2"',
+        '1080p-muxed.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1600x900,CODECS="vp09.00.10.08,opus"',
+        '900p-opus.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS="hvc1.1.6.L120.90,ec-3"',
+        '720p-ec3.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=854x480,CODECS="avc1.4d401e"',
+        '480p-silent.m3u8',
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=426x240',
+        '240p-unknown.m3u8',
+      ].join('\n');
+      const mixed = inspectHlsManifest(mixedNoMediaGroupMaster, BASE_URL);
+      expect(mixed.hasAudio).toBe(true);
+      expect(mixed.variants.map((v) => v.hasAudio)).toEqual([true, true, true, false, true]);
+
+      const pairedAudioMaster = [
+        '#EXTM3U',
+        '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",DEFAULT=YES,URI="audio.m3u8"',
+        '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,CODECS="hvc1.1.6.L120.90",AUDIO="aac"',
+        '1080p.m3u8',
+      ].join('\n');
+      const paired = inspectHlsManifest(pairedAudioMaster, BASE_URL);
+      expect(paired.hasAudio).toBe(true);
+      expect(paired.variants[0].hasAudio).toBe(true);
+      expect(paired.variants[0].audioUrl).toBe(
+        'https://cdn.example.com/videos/stream/audio.m3u8',
+      );
+    });
   });
 
   describe('single media playlist inspection & parsing', () => {
@@ -283,6 +378,56 @@ describe('hlsParser', () => {
       const parsed2 = parseHlsMediaPlaylist(sampleAesCtr, mediaUrl);
       expect(parsed2.isDrm).toBe(true);
       expect(parsed2.drmMethod).toMatch(/SAMPLE-AES-CTR|Widevine/i);
+    });
+
+    it('parses EXT-X-BYTERANGE, EXT-X-MAP BYTERANGE, and total durationSeconds on media playlists', () => {
+      const playlist = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-TARGETDURATION:6',
+        '#EXT-X-MAP:URI="combined.mp4",BYTERANGE="720@0"',
+        '#EXTINF:6.25,',
+        '#EXT-X-BYTERANGE:1000@720',
+        'combined.mp4',
+        '#EXTINF:4.75,',
+        '#EXT-X-BYTERANGE:500',
+        'combined.mp4',
+        '#EXTINF:5.0,',
+        '#EXT-X-BYTERANGE:800@2500',
+        'combined.mp4',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+
+      const inspected = inspectHlsManifest(playlist, mediaUrl);
+      expect(inspected.durationSeconds).toBe(16);
+      expect(inspected.hasAudio).toBe(true);
+
+      const parsed = parseHlsMediaPlaylist(playlist, mediaUrl);
+      expect(parsed.durationSeconds).toBe(16);
+      expect(parsed.container).toBe('fmp4');
+      expect(parsed.segments).toEqual([
+        {
+          url: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initUrl: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initByterange: { offset: 0, length: 720 },
+          byterange: { offset: 720, length: 1000 },
+          duration: 6.25,
+        },
+        {
+          url: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initUrl: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initByterange: { offset: 0, length: 720 },
+          byterange: { offset: 1720, length: 500 },
+          duration: 4.75,
+        },
+        {
+          url: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initUrl: 'https://cdn.example.com/videos/stream/720p/combined.mp4',
+          initByterange: { offset: 0, length: 720 },
+          byterange: { offset: 2500, length: 800 },
+          duration: 5.0,
+        },
+      ]);
     });
   });
 });
