@@ -1294,6 +1294,16 @@ describe('popup UI', () => {
     thumbWrap.click();
     await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel video')).not.toBeNull());
     expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(3);
+
+    // Leaving .thumb-wrap BEFORE clicking Close must NOT suppress the next hover
+    thumbWrap.dispatchEvent(new MouseEvent('mouseleave'));
+    dirCard.querySelector<HTMLButtonElement>('button[data-action="close"]')!.click();
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel')).toBeNull());
+
+    thumbWrap.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel video')).not.toBeNull());
+    expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(4);
   });
 
   it('renders distinct .media-url labels when multiple items share hostname/lastSegment and warns when hasAudio is false', async () => {
@@ -1438,6 +1448,16 @@ describe('popup UI', () => {
       youtubeVariants: [],
       cipheredOnly: true,
     });
+    const ytEmpty = makeItem({
+      id: 'yt:empty',
+      kind: 'youtube',
+      extension: 'mp4',
+      title: 'Empty Variants Video',
+      url: 'https://www.youtube.com/watch?v=empty',
+      detectedAt: 3000,
+      youtubeVariants: [],
+      cipheredOnly: false,
+    });
 
     expect(sortMediaItems([directItem, ytItem]).map((i) => i.id)).toEqual([
       'yt:abc123',
@@ -1445,7 +1465,7 @@ describe('popup UI', () => {
     ]);
 
     const h = setupPopupHarness({
-      items: [directItem, ytItem, ytCiphered],
+      items: [directItem, ytItem, ytCiphered, ytEmpty],
       jobs: [],
     });
 
@@ -1515,5 +1535,17 @@ describe('popup UI', () => {
       true,
     );
     expect(cipherCard.querySelector('button[data-action="inspect"]')).toBeNull();
+
+    // Non-ciphered YouTube card with empty variants hides Load qualities, disables Download, and shows message
+    const emptyCard = h.root.querySelector<HTMLElement>(
+      '.media-card[data-item-id="yt:empty"]',
+    )!;
+    expect(emptyCard.querySelector('button[data-action="inspect"]')).toBeNull();
+    expect(emptyCard.querySelector<HTMLButtonElement>('button[data-action="download"]')!.disabled).toBe(
+      true,
+    );
+    expect(emptyCard.querySelector('.inline-warning')?.textContent).toContain(
+      'No downloadable YouTube stream variants found.',
+    );
   });
 });

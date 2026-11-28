@@ -2772,4 +2772,170 @@ describe('background/index wiring', () => {
     expect(state.items).toEqual([]);
     expect(state.preview).toBeUndefined();
   });
+
+  it('ignores youtubeData in PAGE_MEDIA_FOUND when both sender.tab.url and sender.url are omitted', async () => {
+    const session = createSessionStorageMock();
+    const dnr = createDnrMock();
+    let onMessageListener:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+
+    const fakeChrome = {
+      storage: { session },
+      action: { setBadgeText: vi.fn(async () => undefined) },
+      declarativeNetRequest: dnr,
+      webRequest: {
+        onBeforeSendHeaders: { addListener: vi.fn() },
+        onHeadersReceived: { addListener: vi.fn() },
+        onErrorOccurred: { addListener: vi.fn() },
+      },
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id })),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+        onUpdated: { addListener: vi.fn() },
+        onActivated: { addListener: vi.fn() },
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        cancel: vi.fn(async () => undefined),
+        onChanged: { addListener: vi.fn() },
+      },
+      offscreen: {
+        createDocument: vi.fn(async () => undefined),
+        closeDocument: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+      },
+      runtime: {
+        id: 'ext-yt-omitted-url-test',
+        getURL: (p: string) => `chrome-extension://ext-yt-omitted-url-test/${p}`,
+        getContexts: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => undefined),
+        onMessage: {
+          addListener: vi.fn((fn) => {
+            onMessageListener = fn;
+          }),
+        },
+        onConnect: { addListener: vi.fn() },
+      },
+    };
+
+    setupBackground(fakeChrome as unknown as typeof chrome);
+
+    const res = vi.fn();
+    onMessageListener!(
+      {
+        type: 'PAGE_MEDIA_FOUND',
+        target: 'background',
+        urls: [],
+        title: 'Unknown Sender Page',
+        youtubeData: {
+          videoId: 'spoofNoUrl',
+          title: 'Spoofed Without URL',
+          cipheredOnly: false,
+          variants: [
+            {
+              id: 'yt-muxed-18',
+              label: '360p MP4',
+              height: 360,
+              container: 'fmp4',
+              url: 'https://evil.example.com/steal.mp4',
+              hasAudio: true,
+              supported: true,
+            },
+          ],
+        },
+      } satisfies RuntimeMessage,
+      {
+        tab: { id: 72 } as chrome.tabs.Tab,
+      },
+      res,
+    );
+    await vi.waitFor(() => expect(res).toHaveBeenCalledWith({ ok: true }));
+
+    const stateRes = vi.fn();
+    onMessageListener!(
+      { type: 'GET_TAB_STATE', target: 'background', tabId: 72 },
+      {},
+      stateRes,
+    );
+    await vi.waitFor(() => expect(stateRes).toHaveBeenCalled());
+    const state = stateRes.mock.calls[0][0] as { items: MediaItem[] };
+    expect(state.items).toEqual([]);
+  });
+
+  it('invokes downloads.search with downloads object as receiver during syncDirectDownloadProgress', async () => {
+    const session = createSessionStorageMock();
+    const dnr = createDnrMock();
+    const tabState = new TabStateStore({
+      storage: session,
+      action: { setBadgeText: vi.fn(async () => undefined) },
+    });
+    const jobState = new JobStateStore({ storage: session });
+    const headerRules = new HeaderRuleManager({ dnr });
+
+    const downloadsWithStrictReceiver = {
+      download: vi.fn(async () => 505),
+      cancel: vi.fn(async () => undefined),
+      async search(this: unknown, query: chrome.downloads.DownloadQuery) {
+        if (this !== downloadsWithStrictReceiver) {
+          throw new TypeError('Illegal invocation');
+        }
+        return [
+          {
+            id: query.id ?? 505,
+            state: 'in_progress',
+            bytesReceived: 5_242_880,
+            totalBytes: 10_485_760,
+            url: 'https://cdn.example.com/receiver.mp4',
+          } as chrome.downloads.DownloadItem,
+        ];
+      },
+    };
+
+    const coordinator = new DownloadCoordinator({
+      tabState,
+      jobState,
+      headerRules,
+      storage: session,
+      runtime: {
+        getURL: (p: string) => `chrome-extension://ext-receiver/${p}`,
+        getContexts: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => undefined),
+      },
+      offscreen: {
+        createDocument: vi.fn(async () => undefined),
+        closeDocument: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+      },
+      downloads: downloadsWithStrictReceiver,
+      directProgressPollMs: 60_000,
+    });
+
+    try {
+      await tabState.addMediaItems(88, [
+        makeItem({
+          id: 'direct-receiver-1',
+          tabId: 88,
+          url: 'https://cdn.example.com/receiver.mp4',
+          kind: 'direct',
+          extension: 'mp4',
+        }),
+      ]);
+
+      await coordinator.startDownload(88, 'direct-receiver-1');
+      const jobs = await coordinator.getTabJobs(88);
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]).toMatchObject({
+        percent: 50,
+        detail: '5.0 / 10.0 MB',
+      });
+    } finally {
+      coordinator.dispose();
+    }
+  });
 });

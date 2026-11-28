@@ -224,6 +224,20 @@ function buildResponseSignature(res: RawYouTubePlayerResponse): string {
   return `${videoId}\0${title}\0${formats.length}\0${adaptive.length}\0${directCount}`;
 }
 
+function normalizePageUrl(rawUrl: string): string {
+  if (!rawUrl) {
+    return '';
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = '';
+    return parsed.href;
+  } catch {
+    const hashIndex = rawUrl.indexOf('#');
+    return hashIndex >= 0 ? rawUrl.slice(0, hashIndex) : rawUrl;
+  }
+}
+
 /**
  * Starts the `world: "MAIN"` YouTube bridge that forwards matching player responses
  * to the isolated-world content detector via `window.postMessage`.
@@ -235,6 +249,7 @@ export function startYouTubeMainBridge(
   const win = options.win ?? window;
   const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
 
+  let lastPostedUrl = '';
   let lastPostedSignature = '';
   let retryTimers: Array<ReturnType<typeof setTimeout>> = [];
 
@@ -246,6 +261,14 @@ export function startYouTubeMainBridge(
   }
 
   function publishNow(): boolean {
+    const currentUrl = normalizePageUrl(
+      win.location?.href ?? doc.location?.href ?? '',
+    );
+    if (currentUrl !== lastPostedUrl) {
+      lastPostedUrl = currentUrl;
+      lastPostedSignature = '';
+    }
+
     const payload = readMatchingPlayerResponse(doc, win);
     if (!payload) {
       return false;

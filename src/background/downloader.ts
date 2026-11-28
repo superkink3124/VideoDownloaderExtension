@@ -272,8 +272,7 @@ export class DownloadCoordinator {
     if (this.disposed) {
       return;
     }
-    const search = this.downloads.search;
-    if (typeof search !== 'function') {
+    if (typeof this.downloads.search !== 'function') {
       return;
     }
 
@@ -310,7 +309,7 @@ export class DownloadCoordinator {
 
           let results: chrome.downloads.DownloadItem[];
           try {
-            results = await search({ id: job.downloadId });
+            results = (await this.downloads.search?.({ id: job.downloadId })) ?? [];
           } catch {
             activeDirectRemaining += 1;
             continue;

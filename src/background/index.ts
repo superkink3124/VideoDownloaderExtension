@@ -275,6 +275,7 @@ export function setupBackground(
             }
           }
           const isYoutubeSender =
+            Boolean(sender.tab?.url || sender.url) &&
             (!sender.tab?.url || isYouTubeHostUrl(sender.tab.url)) &&
             (!sender.url || isYouTubeHostUrl(sender.url));
           const yt = isYoutubeSender ? msg.youtubeData : undefined;

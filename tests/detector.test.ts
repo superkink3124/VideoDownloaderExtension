@@ -955,4 +955,62 @@ describe('content/detector', () => {
       setTestPageUrl(prevHref);
     }
   });
+
+  it('youtubeMain bridge re-posts vde-yt-player when revisiting the same video after SPA navigation to Home', () => {
+    const prevHref = window.location.href;
+    const postMessageSpy = vi.spyOn(window, 'postMessage').mockImplementation(() => undefined);
+    try {
+      setTestPageUrl('https://www.youtube.com/watch?v=revisitVidA');
+      let currentPlayerResponse: unknown = {
+        videoDetails: { videoId: 'revisitVidA', title: 'Revisit Video A' },
+        streamingData: {
+          formats: [{ itag: 18, url: 'https://rr1.googlevideo.com/revisitVidA', mimeType: 'video/mp4' }],
+        },
+      };
+      const playerDiv = document.createElement('div');
+      playerDiv.id = 'movie_player';
+      (playerDiv as unknown as { getPlayerResponse: () => unknown }).getPlayerResponse = () =>
+        currentPlayerResponse;
+      document.body.appendChild(playerDiv);
+
+      const bridge = startYouTubeMainBridge({
+        doc: document,
+        win: window,
+        retryDelaysMs: [100],
+      });
+
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+
+      // Navigate SPA to Home `/` where no video player response is active
+      currentPlayerResponse = null;
+      window.history.pushState({}, '', 'https://www.youtube.com/');
+      window.dispatchEvent(new Event('yt-navigate-finish'));
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+
+      // Revisit the exact same `/watch?v=revisitVidA` URL
+      currentPlayerResponse = {
+        videoDetails: { videoId: 'revisitVidA', title: 'Revisit Video A' },
+        streamingData: {
+          formats: [{ itag: 18, url: 'https://rr1.googlevideo.com/revisitVidA', mimeType: 'video/mp4' }],
+        },
+      };
+      window.history.pushState({}, '', 'https://www.youtube.com/watch?v=revisitVidA');
+      window.dispatchEvent(new Event('yt-navigate-finish'));
+
+      expect(postMessageSpy).toHaveBeenCalledTimes(2);
+      expect(postMessageSpy).toHaveBeenLastCalledWith(
+        {
+          source: 'vde-yt-player',
+          payload: expect.objectContaining({
+            videoDetails: expect.objectContaining({ videoId: 'revisitVidA', title: 'Revisit Video A' }),
+          }),
+        },
+        '*',
+      );
+
+      bridge.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
 });

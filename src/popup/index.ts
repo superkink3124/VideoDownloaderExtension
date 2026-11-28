@@ -440,6 +440,7 @@ export async function initPopup(
   const HOVER_PREVIEW_DELAY_MS = 200;
   let hoverPreviewTimer: ReturnType<typeof setTimeout> | null = null;
   let hoverPreviewItemId: string | null = null;
+  let hoveredThumbItemId: string | null = null;
   let hoverSuppressedItemId: string | null = null;
 
   function clearHoverPreviewTimer(): void {
@@ -620,6 +621,9 @@ export async function initPopup(
     previewable: boolean,
   ): void {
     if (isAudioItem(item)) {
+      if (hoveredThumbItemId === item.id) {
+        hoveredThumbItemId = null;
+      }
       if (nodes.thumbWrapEl) {
         nodes.thumbWrapEl.remove();
         nodes.thumbWrapEl = undefined;
@@ -640,6 +644,7 @@ export async function initPopup(
       thumbWrapEl.appendChild(thumbEl);
 
       thumbWrapEl.addEventListener('mouseenter', () => {
+        hoveredThumbItemId = item.id;
         const latest = itemById.get(item.id);
         if (
           destroyed ||
@@ -672,6 +677,9 @@ export async function initPopup(
       });
 
       thumbWrapEl.addEventListener('mouseleave', () => {
+        if (hoveredThumbItemId === item.id) {
+          hoveredThumbItemId = null;
+        }
         if (hoverPreviewItemId === item.id) {
           clearHoverPreviewTimer();
         }
@@ -687,7 +695,9 @@ export async function initPopup(
         }
         clearHoverPreviewTimer();
         if (activePreview?.itemId === latest.id) {
-          hoverSuppressedItemId = latest.id;
+          if (hoveredThumbItemId === latest.id) {
+            hoverSuppressedItemId = latest.id;
+          }
           previewRequestSeq += 1;
           void closeActivePreview();
           return;
@@ -879,9 +889,17 @@ export async function initPopup(
       ? 'YouTube encrypted this stream (signatureCipher); pure-browser download without yt-dlp is unavailable for this video.'
       : undefined;
 
+    const emptyYoutubeWarning =
+      item.kind === 'youtube' &&
+      !item.cipheredOnly &&
+      (!item.youtubeVariants || item.youtubeVariants.length === 0)
+        ? 'No downloadable YouTube stream variants found.'
+        : undefined;
+
     const warningMessage =
       inlineErrorsByItemId.get(item.id) ??
       cipheredWarning ??
+      emptyYoutubeWarning ??
       (inspection ? getInspectionWarning(inspection) : undefined);
 
     if (warningMessage) {
@@ -938,7 +956,7 @@ export async function initPopup(
 
     const actions: HTMLButtonElement[] = [];
 
-    if (isStream && !inspection && !isJobActive && !(item.kind === 'youtube' && item.cipheredOnly)) {
+    if (isStream && item.kind !== 'youtube' && !inspection && !isJobActive) {
       const inspectBtn = document.createElement('button');
       inspectBtn.type = 'button';
       inspectBtn.className = 'btn btn-secondary';
@@ -956,6 +974,10 @@ export async function initPopup(
 
     const hasSupportedVariant = Boolean(inspection?.variants.some((v) => v.supported));
     const blockedByCipher = Boolean(item.cipheredOnly && !hasSupportedVariant);
+    const blockedByEmptyYoutube =
+      item.kind === 'youtube' &&
+      !item.cipheredOnly &&
+      (!item.youtubeVariants || item.youtubeVariants.length === 0);
 
     if (isJobActive && job) {
       const cancelBtn = document.createElement('button');
@@ -976,6 +998,7 @@ export async function initPopup(
       downloadBtn.disabled =
         startingItemIds.has(item.id) ||
         blockedByCipher ||
+        blockedByEmptyYoutube ||
         Boolean(inspection && isInspectionBlocked(inspection));
       downloadBtn.textContent = 'Download';
       downloadBtn.addEventListener('click', () => {
@@ -999,7 +1022,9 @@ export async function initPopup(
           : 'Preview';
       previewBtn.addEventListener('click', () => {
         if (activePreview?.itemId === item.id) {
-          hoverSuppressedItemId = item.id;
+          if (hoveredThumbItemId === item.id) {
+            hoverSuppressedItemId = item.id;
+          }
           previewRequestSeq += 1;
           void closeActivePreview();
           return;
@@ -1159,6 +1184,9 @@ export async function initPopup(
 
     if (hoverPreviewItemId && !activeIds.has(hoverPreviewItemId)) {
       clearHoverPreviewTimer();
+    }
+    if (hoveredThumbItemId && !activeIds.has(hoveredThumbItemId)) {
+      hoveredThumbItemId = null;
     }
     if (hoverSuppressedItemId && !activeIds.has(hoverSuppressedItemId)) {
       hoverSuppressedItemId = null;
@@ -1552,6 +1580,7 @@ export async function initPopup(
       return;
     }
     clearHoverPreviewTimer();
+    hoveredThumbItemId = null;
     hoverSuppressedItemId = null;
     previewRequestSeq += 1;
     void closeActivePreview({ skipRender: true });
@@ -1643,6 +1672,7 @@ export async function initPopup(
     destroy: () => {
       destroyed = true;
       clearHoverPreviewTimer();
+      hoveredThumbItemId = null;
       hoverSuppressedItemId = null;
       previewRequestSeq += 1;
       if (activePreview) {
