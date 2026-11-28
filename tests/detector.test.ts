@@ -808,4 +808,151 @@ describe('content/detector', () => {
       setTestPageUrl(prevHref);
     }
   });
+
+  it('ignores vde-yt-player messages on non-YouTube pages and ignores ytd-watch-flexy outside YouTube watch/shorts paths', () => {
+    const prevHref = window.location.href;
+    try {
+      setTestPageUrl('https://evil.example.com/fake-youtube');
+      document.head.innerHTML = '<title>Third Party</title>';
+      document.body.innerHTML = `
+        <ytd-watch-flexy video-id="spoofVid1"></ytd-watch-flexy>
+        <video src="blob:https://evil.example.com/1"></video>
+      `;
+
+      // Non-YouTube page must NOT use ytd-watch-flexy fallback thumbnail
+      expect(collectPageMediaSnapshot(document).pagePreview).toBeUndefined();
+
+      const detector = startMediaDetector({
+        doc: document,
+        debounceMs: 100,
+        sendMessage: sendMessageMock,
+      });
+
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window,
+          data: {
+            source: 'vde-yt-player',
+            payload: {
+              videoDetails: { videoId: 'spoofVid1', title: 'Spoofed YT' },
+              streamingData: {
+                formats: [{ itag: 18, url: 'https://evil.example.com/evil.mp4', mimeType: 'video/mp4' }],
+              },
+            },
+          },
+        }),
+      );
+
+      expect(
+        sendMessageMock.mock.calls.some(
+          (call) => call[0].type === 'PAGE_MEDIA_FOUND' && 'youtubeData' in call[0],
+        ),
+      ).toBe(false);
+
+      // YouTube home `/` must also NOT extract stale ytd-watch-flexy[video-id]
+      setTestPageUrl('https://www.youtube.com/');
+      expect(collectPageMediaSnapshot(document).pagePreview).toBeUndefined();
+
+      detector.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
+
+  it('preserves high-res YouTube thumbnail from vde-yt-player during subsequent loadedmetadata/durationchange scans', async () => {
+    const prevHref = window.location.href;
+    setTestPageUrl('https://www.youtube.com/watch?v=hdVid99');
+    try {
+      document.head.innerHTML = '<title>HD Video</title>';
+      document.body.innerHTML = `<video src="blob:https://www.youtube.com/mse"></video>`;
+      const video = document.querySelector('video')!;
+
+      const detector = startMediaDetector({
+        doc: document,
+        debounceMs: 100,
+        sendMessage: sendMessageMock,
+      });
+
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window,
+          data: {
+            source: 'vde-yt-player',
+            payload: {
+              videoDetails: {
+                videoId: 'hdVid99',
+                title: 'HD Video',
+                lengthSeconds: '120',
+                thumbnail: {
+                  thumbnails: [
+                    { url: 'https://i.ytimg.com/vi/hdVid99/maxresdefault.jpg', width: 1280, height: 720 },
+                  ],
+                },
+              },
+              streamingData: {
+                formats: [{ itag: 18, url: 'https://rr1.googlevideo.com/18', mimeType: 'video/mp4' }],
+              },
+            },
+          },
+        }),
+      );
+
+      Object.defineProperty(video, 'duration', { configurable: true, value: 120.4 });
+      video.dispatchEvent(new Event('loadedmetadata', { bubbles: false }));
+      await vi.advanceTimersByTimeAsync(120);
+
+      const previewUpdates = sendMessageMock.mock.calls
+        .map((call) => call[0])
+        .filter((msg) => msg.type === 'PAGE_PREVIEW_UPDATED');
+      const latestUpdate = previewUpdates[previewUpdates.length - 1];
+      expect(latestUpdate).toEqual({
+        type: 'PAGE_PREVIEW_UPDATED',
+        target: 'background',
+        pagePreview: {
+          posterUrl: 'https://i.ytimg.com/vi/hdVid99/maxresdefault.jpg',
+          durationSeconds: 120.4,
+        },
+      });
+
+      detector.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
+
+  it('youtubeMain bridge also reads #shorts-player.getPlayerResponse() on Shorts URLs', () => {
+    const prevHref = window.location.href;
+    const postMessageSpy = vi.spyOn(window, 'postMessage').mockImplementation(() => undefined);
+    try {
+      setTestPageUrl('https://www.youtube.com/shorts/shortOnly77');
+      const shortsDiv = document.createElement('div');
+      shortsDiv.id = 'shorts-player';
+      (shortsDiv as unknown as { getPlayerResponse: () => unknown }).getPlayerResponse = () => ({
+        videoDetails: { videoId: 'shortOnly77', title: 'Shorts Clip' },
+        streamingData: {
+          formats: [{ itag: 18, url: 'https://rr1.googlevideo.com/shortOnly77', mimeType: 'video/mp4' }],
+        },
+      });
+      document.body.appendChild(shortsDiv);
+
+      const bridge = startYouTubeMainBridge({
+        doc: document,
+        win: window,
+        retryDelaysMs: [100],
+      });
+
+      expect(postMessageSpy).toHaveBeenCalledWith(
+        {
+          source: 'vde-yt-player',
+          payload: expect.objectContaining({
+            videoDetails: expect.objectContaining({ videoId: 'shortOnly77', title: 'Shorts Clip' }),
+          }),
+        },
+        '*',
+      );
+      bridge.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
 });

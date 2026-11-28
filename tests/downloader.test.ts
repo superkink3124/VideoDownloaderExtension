@@ -2669,4 +2669,107 @@ describe('background/index wiring', () => {
       durationSeconds: 315,
     });
   });
+
+  it('ignores youtubeData in PAGE_MEDIA_FOUND when sender.tab.url is a non-YouTube origin', async () => {
+    const session = createSessionStorageMock();
+    const dnr = createDnrMock();
+    let onMessageListener:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+
+    const fakeChrome = {
+      storage: { session },
+      action: { setBadgeText: vi.fn(async () => undefined) },
+      declarativeNetRequest: dnr,
+      webRequest: {
+        onBeforeSendHeaders: { addListener: vi.fn() },
+        onHeadersReceived: { addListener: vi.fn() },
+        onErrorOccurred: { addListener: vi.fn() },
+      },
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, url: 'https://evil.example.com/watch?v=spoof' })),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+        onUpdated: { addListener: vi.fn() },
+        onActivated: { addListener: vi.fn() },
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        cancel: vi.fn(async () => undefined),
+        onChanged: { addListener: vi.fn() },
+      },
+      offscreen: {
+        createDocument: vi.fn(async () => undefined),
+        closeDocument: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+      },
+      runtime: {
+        id: 'ext-yt-spoof-test',
+        getURL: (p: string) => `chrome-extension://ext-yt-spoof-test/${p}`,
+        getContexts: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => undefined),
+        onMessage: {
+          addListener: vi.fn((fn) => {
+            onMessageListener = fn;
+          }),
+        },
+        onConnect: { addListener: vi.fn() },
+      },
+    };
+
+    setupBackground(fakeChrome as unknown as typeof chrome);
+
+    const res = vi.fn();
+    onMessageListener!(
+      {
+        type: 'PAGE_MEDIA_FOUND',
+        target: 'background',
+        urls: [],
+        title: 'Third-party Page',
+        youtubeData: {
+          videoId: 'spoof999',
+          title: 'Spoofed YouTube Item',
+          durationSeconds: 99,
+          thumbnailUrl: 'https://evil.example.com/thumb.jpg',
+          cipheredOnly: false,
+          variants: [
+            {
+              id: 'yt-muxed-18',
+              label: '360p MP4',
+              height: 360,
+              container: 'fmp4',
+              url: 'https://evil.example.com/steal.mp4',
+              hasAudio: true,
+              supported: true,
+            },
+          ],
+        },
+      } satisfies RuntimeMessage,
+      {
+        tab: { id: 71, url: 'https://evil.example.com/watch?v=spoof' } as chrome.tabs.Tab,
+        origin: 'https://evil.example.com',
+      },
+      res,
+    );
+    await vi.waitFor(() => expect(res).toHaveBeenCalledWith({ ok: true }));
+
+    const stateRes = vi.fn();
+    onMessageListener!(
+      { type: 'GET_TAB_STATE', target: 'background', tabId: 71 },
+      {},
+      stateRes,
+    );
+    await vi.waitFor(() => expect(stateRes).toHaveBeenCalled());
+    const state = stateRes.mock.calls[0][0] as {
+      items: MediaItem[];
+      preview?: VideoPreviewMedia;
+    };
+
+    expect(state.items).toEqual([]);
+    expect(state.preview).toBeUndefined();
+  });
 });

@@ -69,6 +69,32 @@ function getNormalizedPageUrl(doc?: Document | null): string {
   }
 }
 
+function isYouTubeHost(rawUrl: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    return /(?:^|\.)youtube\.com$/i.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isYouTubeVideoPageUrl(rawUrl: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!/(?:^|\.)youtube\.com$/i.test(parsed.hostname)) {
+      return false;
+    }
+    return /^\/(?:watch|shorts|embed|live)(?:\/|$)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function extractYouTubeVideoIdFromUrl(rawUrl: string): string | null {
   if (!rawUrl) {
     return null;
@@ -111,12 +137,14 @@ function extractPageFallbackThumbnailUrl(doc: Document, baseUri: string): string
     return `https://i.ytimg.com/vi/${encodeURIComponent(urlVideoId)}/hqdefault.jpg`;
   }
 
-  const flexyVideoId = doc
-    .querySelector('ytd-watch-flexy[video-id]')
-    ?.getAttribute('video-id')
-    ?.trim();
-  if (flexyVideoId) {
-    return `https://i.ytimg.com/vi/${encodeURIComponent(flexyVideoId)}/hqdefault.jpg`;
+  if (isYouTubeVideoPageUrl(pageUrl)) {
+    const flexyVideoId = doc
+      .querySelector('ytd-watch-flexy[video-id]')
+      ?.getAttribute('video-id')
+      ?.trim();
+    if (flexyVideoId) {
+      return `https://i.ytimg.com/vi/${encodeURIComponent(flexyVideoId)}/hqdefault.jpg`;
+    }
   }
 
   const overlayEl = doc.querySelector('.ytp-cued-thumbnail-overlay-image');
@@ -458,6 +486,7 @@ export function startMediaDetector(
   let lastPagePreviewKey = '';
   let lastReportedTitle: string | null = null;
   let lastYoutubeKey = '';
+  let reportedYouTubePosterUrl = '';
   let currentPageUrl = getNormalizedPageUrl(doc);
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -470,6 +499,7 @@ export function startMediaDetector(
       lastPagePreviewKey = '';
       lastReportedTitle = null;
       lastYoutubeKey = '';
+      reportedYouTubePosterUrl = '';
       return true;
     }
     return false;
@@ -479,6 +509,24 @@ export function startMediaDetector(
     checkUrlChangeAndReset();
 
     const snapshot = collectPageMediaSnapshot(doc);
+    let effectiveSnapshotPreview = snapshot.pagePreview;
+    if (
+      reportedYouTubePosterUrl &&
+      effectiveSnapshotPreview &&
+      !effectiveSnapshotPreview.thumbnailDataUrl &&
+      (!effectiveSnapshotPreview.posterUrl ||
+        /^https:\/\/i\.ytimg\.com\/vi\/[^/]+\/hqdefault\.jpg$/i.test(
+          effectiveSnapshotPreview.posterUrl,
+        ))
+    ) {
+      effectiveSnapshotPreview = {
+        ...effectiveSnapshotPreview,
+        posterUrl: reportedYouTubePosterUrl,
+      };
+    } else if (reportedYouTubePosterUrl && !effectiveSnapshotPreview) {
+      effectiveSnapshotPreview = { posterUrl: reportedYouTubePosterUrl };
+    }
+
     const newEntries = snapshot.entries.filter((entry) => !reportedUrls.has(entry.url));
 
     if (newEntries.length > 0) {
@@ -486,8 +534,8 @@ export function startMediaDetector(
         reportedUrls.add(entry.url);
         reportedEntryPreviews.set(entry.url, previewKey(entry));
       }
-      if (snapshot.pagePreview) {
-        lastPagePreviewKey = previewKey(snapshot.pagePreview);
+      if (effectiveSnapshotPreview) {
+        lastPagePreviewKey = previewKey(effectiveSnapshotPreview);
       }
       lastReportedTitle = snapshot.title;
       void sendMessage({
@@ -495,7 +543,7 @@ export function startMediaDetector(
         target: 'background',
         urls: newEntries.map((entry) => entry.url),
         entries: newEntries,
-        ...(snapshot.pagePreview ? { pagePreview: snapshot.pagePreview } : {}),
+        ...(effectiveSnapshotPreview ? { pagePreview: effectiveSnapshotPreview } : {}),
         title: snapshot.title,
       });
     }
@@ -522,19 +570,19 @@ export function startMediaDetector(
       }
     }
 
-    const nextPagePreviewKey = previewKey(snapshot.pagePreview);
+    const nextPagePreviewKey = previewKey(effectiveSnapshotPreview);
     const pagePreviewChanged =
-      Boolean(snapshot.pagePreview) && nextPagePreviewKey !== lastPagePreviewKey;
+      Boolean(effectiveSnapshotPreview) && nextPagePreviewKey !== lastPagePreviewKey;
 
     if (pagePreviewChanged || changedEntries.length > 0) {
-      if (snapshot.pagePreview) {
+      if (effectiveSnapshotPreview) {
         lastPagePreviewKey = nextPagePreviewKey;
       }
       for (const entry of changedEntries) {
         reportedEntryPreviews.set(entry.url, previewKey(entry));
       }
       const effectivePagePreview: VideoPreviewMedia =
-        snapshot.pagePreview ?? {
+        effectiveSnapshotPreview ?? {
           ...(changedEntries[0]?.thumbnailDataUrl
             ? { thumbnailDataUrl: changedEntries[0].thumbnailDataUrl }
             : {}),
@@ -607,12 +655,17 @@ export function startMediaDetector(
 
     checkUrlChangeAndReset();
 
+    const pageUrl = getNormalizedPageUrl(doc);
+    if (!isYouTubeHost(pageUrl)) {
+      return;
+    }
+
     const parsed = parseYouTubePlayerResponse(data.payload);
     if (!parsed) {
       return;
     }
 
-    const expectedVideoId = extractYouTubeVideoIdFromUrl(getNormalizedPageUrl(doc));
+    const expectedVideoId = extractYouTubeVideoIdFromUrl(pageUrl);
     if (expectedVideoId && parsed.videoId !== expectedVideoId) {
       return;
     }
@@ -622,6 +675,9 @@ export function startMediaDetector(
       return;
     }
     lastYoutubeKey = ytKey;
+    if (parsed.thumbnailUrl) {
+      reportedYouTubePosterUrl = parsed.thumbnailUrl;
+    }
 
     const ytPreview: VideoPreviewMedia | undefined =
       parsed.thumbnailUrl || parsed.durationSeconds !== undefined

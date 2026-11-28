@@ -160,27 +160,40 @@ export function readMatchingPlayerResponse(
 ): RawYouTubePlayerResponse | null {
   const currentUrl = win.location?.href ?? doc.location?.href ?? '';
   const expectedVideoId = extractYouTubeVideoIdFromUrl(currentUrl);
-
-  let moviePlayerResponse: RawYouTubePlayerResponse | null = null;
+  let isShortsPath = false;
   try {
-    const playerEl = doc.getElementById('movie_player') as
-      | { getPlayerResponse?: () => unknown }
-      | null;
-    if (playerEl && typeof playerEl.getPlayerResponse === 'function') {
-      const candidate = sanitizePlayerResponse(playerEl.getPlayerResponse());
-      if (
-        candidate &&
-        (!expectedVideoId || candidate.videoDetails?.videoId === expectedVideoId)
-      ) {
-        moviePlayerResponse = candidate;
-      }
-    }
+    isShortsPath = /^\/shorts(?:\/|$)/i.test(new URL(currentUrl).pathname);
   } catch {
-    // Ignore page getter exceptions.
+    isShortsPath = false;
   }
 
-  if (moviePlayerResponse && hasStreamingEntries(moviePlayerResponse)) {
-    return moviePlayerResponse;
+  const playerIds = isShortsPath
+    ? ['shorts-player', 'movie_player']
+    : ['movie_player', 'shorts-player'];
+
+  let moviePlayerResponse: RawYouTubePlayerResponse | null = null;
+  for (const playerId of playerIds) {
+    try {
+      const playerEl = doc.getElementById(playerId) as
+        | { getPlayerResponse?: () => unknown }
+        | null;
+      if (playerEl && typeof playerEl.getPlayerResponse === 'function') {
+        const candidate = sanitizePlayerResponse(playerEl.getPlayerResponse());
+        if (
+          candidate &&
+          (!expectedVideoId || candidate.videoDetails?.videoId === expectedVideoId)
+        ) {
+          if (hasStreamingEntries(candidate)) {
+            return candidate;
+          }
+          if (!moviePlayerResponse) {
+            moviePlayerResponse = candidate;
+          }
+        }
+      }
+    } catch {
+      // Ignore page getter exceptions.
+    }
   }
 
   try {

@@ -40,6 +40,17 @@ function extractOrigin(rawUrl?: string): string | undefined {
   }
 }
 
+function isYouTubeHostUrl(rawUrl?: string): boolean {
+  if (!rawUrl) {
+    return false;
+  }
+  try {
+    return /(?:^|\.)youtube\.com$/i.test(new URL(rawUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -263,7 +274,12 @@ export function setupBackground(
               updated = true;
             }
           }
-          const effectiveTitle = msg.title || msg.youtubeData?.title || '';
+          const isYoutubeSender =
+            (!sender.tab?.url || isYouTubeHostUrl(sender.tab.url)) &&
+            (!sender.url || isYouTubeHostUrl(sender.url));
+          const yt = isYoutubeSender ? msg.youtubeData : undefined;
+
+          const effectiveTitle = msg.title || yt?.title || '';
           if (effectiveTitle) {
             await tabState.updateTabTitle(tabId, effectiveTitle);
           }
@@ -311,7 +327,6 @@ export function setupBackground(
             });
           }
 
-          const yt = msg.youtubeData;
           const ytVideoId = yt?.videoId?.trim();
           if (yt && ytVideoId) {
             const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytVideoId)}`;
