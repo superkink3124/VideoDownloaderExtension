@@ -1,8 +1,26 @@
-import type { RuntimeMessage } from '../shared/types.js';
+import type {
+  PageMediaEntry,
+  RuntimeMessage,
+  VideoPreviewMedia,
+} from '../shared/types.js';
 
 const DEFAULT_DEBOUNCE_MS = 250;
+const MAX_THUMBNAIL_WIDTH = 160;
+const MAX_THUMBNAIL_HEIGHT = 90;
+const THUMBNAIL_JPEG_QUALITY = 0.65;
+const FOCUS_HIGHLIGHT_OUTLINE = '3px solid #2563eb';
+const FOCUS_HIGHLIGHT_DURATION_MS = 1500;
 
-function resolveHttpUrl(raw: string | null | undefined, baseUri: string): string | null {
+const activeFocusHighlights = new WeakMap<
+  HTMLVideoElement,
+  { timer: ReturnType<typeof setTimeout>; previousOutline: string }
+>();
+
+function resolveUrlWithProtocols(
+  raw: string | null | undefined,
+  baseUri: string,
+  allowedProtocols: ReadonlySet<string>,
+): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) {
     return null;
@@ -10,7 +28,7 @@ function resolveHttpUrl(raw: string | null | undefined, baseUri: string): string
 
   try {
     const parsed = baseUri ? new URL(trimmed, baseUri) : new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    if (!allowedProtocols.has(parsed.protocol)) {
       return null;
     }
     return parsed.toString();
@@ -19,13 +37,79 @@ function resolveHttpUrl(raw: string | null | undefined, baseUri: string): string
   }
 }
 
+const HTTP_PROTOCOLS = new Set(['http:', 'https:']);
+const POSTER_PROTOCOLS = new Set(['http:', 'https:', 'data:']);
+
+function resolveHttpUrl(raw: string | null | undefined, baseUri: string): string | null {
+  return resolveUrlWithProtocols(raw, baseUri, HTTP_PROTOCOLS);
+}
+
+function getDocBaseUri(doc?: Document | null): string {
+  return doc?.baseURI || (typeof location !== 'undefined' ? location.href : '');
+}
+
+function previewKey(preview?: VideoPreviewMedia): string {
+  if (!preview) {
+    return '';
+  }
+  return `${preview.thumbnailDataUrl ?? ''}\0${preview.posterUrl ?? ''}`;
+}
+
+/**
+ * Captures a scaled (`<=160x90`, JPEG `0.65`) frame thumbnail when video frame
+ * data is ready and untainted, and extracts any `http:`/`https:`/`data:` poster.
+ */
+export function captureVideoThumbnail(video: HTMLVideoElement): VideoPreviewMedia {
+  const result: VideoPreviewMedia = {};
+  const doc = video.ownerDocument ?? (typeof document !== 'undefined' ? document : undefined);
+  const posterResolved = resolveUrlWithProtocols(
+    video.getAttribute('poster'),
+    getDocBaseUri(doc),
+    POSTER_PROTOCOLS,
+  );
+  if (posterResolved) {
+    if (posterResolved.startsWith('data:')) {
+      result.thumbnailDataUrl = posterResolved;
+    } else {
+      result.posterUrl = posterResolved;
+    }
+  }
+
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && doc) {
+    const scale = Math.min(
+      MAX_THUMBNAIL_WIDTH / video.videoWidth,
+      MAX_THUMBNAIL_HEIGHT / video.videoHeight,
+      1,
+    );
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    const canvas = doc.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/jpeg', THUMBNAIL_JPEG_QUALITY);
+        if (typeof dataUrl === 'string' && dataUrl.startsWith('data:') && dataUrl !== 'data:,') {
+          result.thumbnailDataUrl = dataUrl;
+        }
+      }
+    } catch {
+      // Cross-origin tainted canvases throw SecurityError; keep any poster fallback.
+    }
+  }
+
+  return result;
+}
+
 /**
  * Scans `<video>`, `<audio>`, and `<source>` elements for unique `http:`/`https:` URLs,
  * ignoring `blob:`, `data:`, and `mediastream:` sources.
  */
 export function collectMediaUrls(doc: Document = document): string[] {
   const seen = new Set<string>();
-  const baseUri = doc.baseURI || (typeof location !== 'undefined' ? location.href : '');
+  const baseUri = getDocBaseUri(doc);
   const elements = doc.querySelectorAll('video, audio, source');
 
   for (const el of elements) {
@@ -44,6 +128,161 @@ export function collectMediaUrls(doc: Document = document): string[] {
   }
 
   return Array.from(seen);
+}
+
+/**
+ * Collects unique media URLs, per-entry thumbnail/poster metadata, and the
+ * best page-level `<video>` preview alongside the document title.
+ */
+export function collectPageMediaSnapshot(doc: Document = document): {
+  urls: string[];
+  entries: PageMediaEntry[];
+  pagePreview?: VideoPreviewMedia;
+  title: string;
+} {
+  const baseUri = getDocBaseUri(doc);
+  const videoPreviews = new Map<Element, VideoPreviewMedia>();
+  let bestThumb: { preview: VideoPreviewMedia; area: number } | null = null;
+  let bestPoster: { preview: VideoPreviewMedia; area: number } | null = null;
+
+  for (const video of doc.querySelectorAll('video')) {
+    const preview = captureVideoThumbnail(video);
+    videoPreviews.set(video, preview);
+    const area =
+      video.videoWidth > 0 && video.videoHeight > 0
+        ? video.videoWidth * video.videoHeight
+        : 0;
+    if (preview.thumbnailDataUrl) {
+      if (!bestThumb || area > bestThumb.area) {
+        bestThumb = { preview, area };
+      }
+    } else if (preview.posterUrl) {
+      if (!bestPoster || area > bestPoster.area) {
+        bestPoster = { preview, area };
+      }
+    }
+  }
+
+  const pagePreview = bestThumb?.preview ?? bestPoster?.preview;
+  const entries: PageMediaEntry[] = [];
+  const entryByUrl = new Map<string, PageMediaEntry>();
+  const elements = doc.querySelectorAll('video, audio, source');
+
+  for (const el of elements) {
+    let preview: VideoPreviewMedia | undefined;
+    if (el.tagName === 'VIDEO') {
+      preview = videoPreviews.get(el);
+    } else if (el.tagName === 'SOURCE' && el.parentElement?.tagName === 'VIDEO') {
+      preview = videoPreviews.get(el.parentElement);
+    }
+
+    const candidates: Array<string | null | undefined> = [];
+    if ('currentSrc' in el && typeof (el as HTMLMediaElement).currentSrc === 'string') {
+      candidates.push((el as HTMLMediaElement).currentSrc);
+    }
+    candidates.push(el.getAttribute('src'));
+
+    for (const candidate of candidates) {
+      const resolved = resolveHttpUrl(candidate, baseUri);
+      if (!resolved) {
+        continue;
+      }
+      const existing = entryByUrl.get(resolved);
+      if (!existing) {
+        const entry: PageMediaEntry = { url: resolved };
+        if (preview?.thumbnailDataUrl) {
+          entry.thumbnailDataUrl = preview.thumbnailDataUrl;
+        }
+        if (preview?.posterUrl) {
+          entry.posterUrl = preview.posterUrl;
+        }
+        entryByUrl.set(resolved, entry);
+        entries.push(entry);
+      } else if (preview) {
+        if (!existing.thumbnailDataUrl && preview.thumbnailDataUrl) {
+          existing.thumbnailDataUrl = preview.thumbnailDataUrl;
+        }
+        if (!existing.posterUrl && preview.posterUrl) {
+          existing.posterUrl = preview.posterUrl;
+        }
+      }
+    }
+  }
+
+  const urls = entries.map((entry) => entry.url);
+  const title = doc.title ?? '';
+  return pagePreview ? { urls, entries, pagePreview, title } : { urls, entries, title };
+}
+
+function findMatchingVideo(
+  videos: HTMLVideoElement[],
+  url: string,
+  baseUri: string,
+): HTMLVideoElement | undefined {
+  for (const video of videos) {
+    const rawSrc = video.getAttribute('src');
+    if (
+      video.currentSrc === url ||
+      rawSrc === url ||
+      resolveHttpUrl(rawSrc, baseUri) === url
+    ) {
+      return video;
+    }
+    for (const source of video.querySelectorAll('source')) {
+      const sourceRaw = source.getAttribute('src');
+      if (sourceRaw === url || resolveHttpUrl(sourceRaw, baseUri) === url) {
+        return video;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Scrolls to and briefly highlights the matching `<video>` element (or the
+ * largest `<video>` on the page when `url` is omitted or uses MSE `blob:`).
+ */
+export function focusPageVideo(doc: Document, url?: string): boolean {
+  const videos = Array.from(doc.querySelectorAll('video'));
+  if (videos.length === 0) {
+    return false;
+  }
+
+  const baseUri = getDocBaseUri(doc);
+  let target = url ? findMatchingVideo(videos, url, baseUri) : undefined;
+  if (!target) {
+    target = videos[0];
+    let bestArea = -1;
+    for (const video of videos) {
+      const rect = video.getBoundingClientRect?.();
+      const rectArea = rect && rect.width > 0 && rect.height > 0 ? rect.width * rect.height : 0;
+      const mediaArea =
+        video.videoWidth > 0 && video.videoHeight > 0
+          ? video.videoWidth * video.videoHeight
+          : 0;
+      const area = rectArea || mediaArea;
+      if (area > bestArea) {
+        bestArea = area;
+        target = video;
+      }
+    }
+  }
+
+  target.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+
+  const existingHighlight = activeFocusHighlights.get(target);
+  const previousOutline = existingHighlight ? existingHighlight.previousOutline : target.style.outline;
+  if (existingHighlight) {
+    clearTimeout(existingHighlight.timer);
+  }
+  target.style.outline = FOCUS_HIGHLIGHT_OUTLINE;
+  const timer = setTimeout(() => {
+    target.style.outline = previousOutline;
+    activeFocusHighlights.delete(target);
+  }, FOCUS_HIGHLIGHT_DURATION_MS);
+  activeFocusHighlights.set(target, { timer, previousOutline });
+
+  return true;
 }
 
 export interface MediaDetectorOptions {
@@ -71,34 +310,77 @@ export function startMediaDetector(
       chrome.runtime.sendMessage(message).catch(() => undefined));
 
   const reportedUrls = new Set<string>();
+  const reportedEntryPreviews = new Map<string, string>();
+  let lastPagePreviewKey = '';
   let lastReportedTitle: string | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
   function scanAndReport(): void {
-    const currentTitle = doc.title ?? '';
-    const urls = collectMediaUrls(doc);
-    const newUrls = urls.filter((url) => !reportedUrls.has(url));
+    const snapshot = collectPageMediaSnapshot(doc);
+    const newEntries = snapshot.entries.filter((entry) => !reportedUrls.has(entry.url));
 
-    if (newUrls.length > 0) {
-      for (const url of newUrls) {
-        reportedUrls.add(url);
+    if (newEntries.length > 0) {
+      for (const entry of newEntries) {
+        reportedUrls.add(entry.url);
+        reportedEntryPreviews.set(entry.url, previewKey(entry));
       }
-      lastReportedTitle = currentTitle;
+      if (snapshot.pagePreview) {
+        lastPagePreviewKey = previewKey(snapshot.pagePreview);
+      }
+      lastReportedTitle = snapshot.title;
       void sendMessage({
         type: 'PAGE_MEDIA_FOUND',
         target: 'background',
-        urls: newUrls,
-        title: currentTitle,
+        urls: newEntries.map((entry) => entry.url),
+        entries: newEntries,
+        ...(snapshot.pagePreview ? { pagePreview: snapshot.pagePreview } : {}),
+        title: snapshot.title,
       });
       return;
     }
 
-    if (currentTitle !== lastReportedTitle) {
-      lastReportedTitle = currentTitle;
+    if (snapshot.title !== lastReportedTitle) {
+      lastReportedTitle = snapshot.title;
       void sendMessage({
         type: 'PAGE_TITLE_UPDATED',
         target: 'background',
-        title: currentTitle,
+        title: snapshot.title,
+      });
+    }
+
+    const changedEntries: PageMediaEntry[] = [];
+    for (const entry of snapshot.entries) {
+      const nextEntryKey = previewKey(entry);
+      if (nextEntryKey && nextEntryKey !== reportedEntryPreviews.get(entry.url)) {
+        changedEntries.push(entry);
+      }
+    }
+
+    const nextPagePreviewKey = previewKey(snapshot.pagePreview);
+    const pagePreviewChanged =
+      Boolean(snapshot.pagePreview) && nextPagePreviewKey !== lastPagePreviewKey;
+
+    if (pagePreviewChanged || changedEntries.length > 0) {
+      if (snapshot.pagePreview) {
+        lastPagePreviewKey = nextPagePreviewKey;
+      }
+      for (const entry of changedEntries) {
+        reportedEntryPreviews.set(entry.url, previewKey(entry));
+      }
+      const effectivePagePreview: VideoPreviewMedia =
+        snapshot.pagePreview ?? {
+          ...(changedEntries[0]?.thumbnailDataUrl
+            ? { thumbnailDataUrl: changedEntries[0].thumbnailDataUrl }
+            : {}),
+          ...(changedEntries[0]?.posterUrl
+            ? { posterUrl: changedEntries[0].posterUrl }
+            : {}),
+        };
+      void sendMessage({
+        type: 'PAGE_PREVIEW_UPDATED',
+        target: 'background',
+        pagePreview: effectivePagePreview,
+        ...(changedEntries.length > 0 ? { entries: changedEntries } : {}),
       });
     }
   }
@@ -125,14 +407,15 @@ export function startMediaDetector(
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['src'],
+      attributeFilter: ['src', 'poster'],
     });
   }
 
-  const onLoadStart = () => {
+  const onMediaEvent = () => {
     scheduleScan();
   };
-  doc.addEventListener('loadstart', onLoadStart, true);
+  doc.addEventListener('loadstart', onMediaEvent, true);
+  doc.addEventListener('loadeddata', onMediaEvent, true);
 
   return {
     rescan: scanAndReport,
@@ -143,14 +426,15 @@ export function startMediaDetector(
       }
       observer?.disconnect();
       observer = null;
-      doc.removeEventListener('loadstart', onLoadStart, true);
+      doc.removeEventListener('loadstart', onMediaEvent, true);
+      doc.removeEventListener('loadeddata', onMediaEvent, true);
     },
   };
 }
 
 /**
- * Handles synchronous `GET_PAGE_METADATA` queries while ignoring messages
- * targeted at other extension contexts.
+ * Handles synchronous `GET_PAGE_METADATA` and `CONTENT_FOCUS_VIDEO` queries
+ * while ignoring messages targeted at other extension contexts.
  */
 export function createDetectorMessageHandler(doc: Document = document) {
   return (
@@ -161,15 +445,18 @@ export function createDetectorMessageHandler(doc: Document = document) {
     if (!message || typeof message !== 'object') {
       return false;
     }
-    const candidate = message as { type?: unknown; target?: unknown };
+    const candidate = message as { type?: unknown; target?: unknown; url?: unknown };
     if (candidate.target !== undefined && candidate.target !== 'content') {
       return false;
     }
     if (candidate.type === 'GET_PAGE_METADATA') {
-      sendResponse({
-        urls: collectMediaUrls(doc),
-        title: doc.title ?? '',
-      });
+      sendResponse(collectPageMediaSnapshot(doc));
+    } else if (candidate.type === 'CONTENT_FOCUS_VIDEO') {
+      const focused = focusPageVideo(
+        doc,
+        typeof candidate.url === 'string' ? candidate.url : undefined,
+      );
+      sendResponse({ ok: true, focused });
     }
     return false;
   };

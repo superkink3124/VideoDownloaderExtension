@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  captureVideoThumbnail,
   collectMediaUrls,
+  collectPageMediaSnapshot,
   createDetectorMessageHandler,
+  focusPageVideo,
   startMediaDetector,
 } from '../src/content/detector';
 import type { RuntimeMessage } from '../src/shared/types';
@@ -75,6 +78,7 @@ describe('content/detector', () => {
       type: 'PAGE_MEDIA_FOUND',
       target: 'background',
       urls: ['https://cdn.example.com/first.mp4'],
+      entries: [{ url: 'https://cdn.example.com/first.mp4' }],
       title: 'Initial Video Title',
     });
 
@@ -97,6 +101,10 @@ describe('content/detector', () => {
       urls: [
         'https://cdn.example.com/second.mp4',
         'https://cdn.example.com/track.m4a',
+      ],
+      entries: [
+        { url: 'https://cdn.example.com/second.mp4' },
+        { url: 'https://cdn.example.com/track.m4a' },
       ],
       title: 'Initial Video Title',
     });
@@ -151,7 +159,256 @@ describe('content/detector', () => {
     expect(handled).toBe(false);
     expect(sendResponse).toHaveBeenCalledWith({
       urls: ['https://cdn.example.com/stream.m3u8'],
+      entries: [{ url: 'https://cdn.example.com/stream.m3u8' }],
       title: 'Initial Video Title',
     });
+  });
+
+  it('captures scaled <=160x90 JPEG frame when video readyState >= 2', () => {
+    const video = document.createElement('video');
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 2 });
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 });
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 });
+
+    const drawImage = vi.fn();
+    const toDataURL = vi.fn(() => 'data:image/jpeg;base64,scaledframe');
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage })),
+      toDataURL,
+    } as unknown as HTMLCanvasElement;
+
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return fakeCanvas;
+      }
+      return origCreateElement(tagName);
+    });
+
+    const preview = captureVideoThumbnail(video);
+    expect(fakeCanvas.width).toBe(160);
+    expect(fakeCanvas.height).toBe(90);
+    expect(drawImage).toHaveBeenCalledWith(video, 0, 0, 160, 90);
+    expect(toDataURL).toHaveBeenCalledWith('image/jpeg', 0.65);
+    expect(preview).toEqual({
+      thumbnailDataUrl: 'data:image/jpeg;base64,scaledframe',
+    });
+  });
+
+  it('falls back to poster URL when canvas toDataURL throws SecurityError and handles data/http/invalid posters', () => {
+    const taintedVideo = document.createElement('video');
+    taintedVideo.setAttribute('poster', 'https://cdn.example.com/poster.jpg');
+    Object.defineProperty(taintedVideo, 'readyState', { configurable: true, value: 4 });
+    Object.defineProperty(taintedVideo, 'videoWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(taintedVideo, 'videoHeight', { configurable: true, value: 720 });
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage: vi.fn() })),
+      toDataURL: vi.fn(() => {
+        throw new DOMException('Tainted canvas', 'SecurityError');
+      }),
+    } as unknown as HTMLCanvasElement;
+
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return fakeCanvas;
+      }
+      return origCreateElement(tagName);
+    });
+
+    expect(captureVideoThumbnail(taintedVideo)).toEqual({
+      posterUrl: 'https://cdn.example.com/poster.jpg',
+    });
+
+    const dataPosterVideo = document.createElement('video');
+    dataPosterVideo.setAttribute('poster', 'data:image/png;base64,AAAA');
+    expect(captureVideoThumbnail(dataPosterVideo)).toEqual({
+      thumbnailDataUrl: 'data:image/png;base64,AAAA',
+    });
+
+    const invalidPosterVideo = document.createElement('video');
+    invalidPosterVideo.setAttribute('poster', 'javascript:alert(1)');
+    expect(captureVideoThumbnail(invalidPosterVideo)).toEqual({});
+  });
+
+  it('collectPageMediaSnapshot collects entries and selects pagePreview preferring thumbnailDataUrl and larger dimensions', () => {
+    const v1 = document.createElement('video');
+    v1.setAttribute('src', 'https://cdn.example.com/small.mp4');
+    v1.setAttribute('poster', 'https://cdn.example.com/small-poster.jpg');
+    Object.defineProperty(v1, 'videoWidth', { configurable: true, value: 640 });
+    Object.defineProperty(v1, 'videoHeight', { configurable: true, value: 360 });
+
+    const v2 = document.createElement('video');
+    v2.setAttribute('poster', 'https://cdn.example.com/large-poster.jpg');
+    Object.defineProperty(v2, 'readyState', { configurable: true, value: 2 });
+    Object.defineProperty(v2, 'videoWidth', { configurable: true, value: 1280 });
+    Object.defineProperty(v2, 'videoHeight', { configurable: true, value: 720 });
+    const s2 = document.createElement('source');
+    s2.setAttribute('src', 'https://cdn.example.com/large.mp4');
+    v2.appendChild(s2);
+
+    document.body.appendChild(v1);
+    document.body.appendChild(v2);
+
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage: vi.fn() })),
+      toDataURL: vi.fn(() => 'data:image/jpeg;base64,largeframe'),
+    } as unknown as HTMLCanvasElement;
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return fakeCanvas;
+      }
+      return origCreateElement(tagName);
+    });
+
+    const snapshot = collectPageMediaSnapshot(document);
+    expect(snapshot).toEqual({
+      urls: [
+        'https://cdn.example.com/small.mp4',
+        'https://cdn.example.com/large.mp4',
+      ],
+      entries: [
+        {
+          url: 'https://cdn.example.com/small.mp4',
+          posterUrl: 'https://cdn.example.com/small-poster.jpg',
+        },
+        {
+          url: 'https://cdn.example.com/large.mp4',
+          thumbnailDataUrl: 'data:image/jpeg;base64,largeframe',
+          posterUrl: 'https://cdn.example.com/large-poster.jpg',
+        },
+      ],
+      pagePreview: {
+        thumbnailDataUrl: 'data:image/jpeg;base64,largeframe',
+        posterUrl: 'https://cdn.example.com/large-poster.jpg',
+      },
+      title: 'Initial Video Title',
+    });
+  });
+
+  it('listens for loadeddata in capture phase and emits debounced PAGE_PREVIEW_UPDATED when thumbnail becomes available', async () => {
+    const video = document.createElement('video');
+    video.setAttribute('src', 'https://cdn.example.com/video.mp4');
+    document.body.appendChild(video);
+
+    const detector = startMediaDetector({
+      doc: document,
+      debounceMs: 150,
+      sendMessage: sendMessageMock,
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendMessageMock).toHaveBeenLastCalledWith({
+      type: 'PAGE_MEDIA_FOUND',
+      target: 'background',
+      urls: ['https://cdn.example.com/video.mp4'],
+      entries: [{ url: 'https://cdn.example.com/video.mp4' }],
+      title: 'Initial Video Title',
+    });
+
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 2 });
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 640 });
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 360 });
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ({ drawImage: vi.fn() })),
+      toDataURL: vi.fn(() => 'data:image/jpeg;base64,decodedframe'),
+    } as unknown as HTMLCanvasElement;
+    const origCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tagName: string) => {
+      if (tagName.toLowerCase() === 'canvas') {
+        return fakeCanvas;
+      }
+      return origCreateElement(tagName);
+    });
+
+    // loadeddata does not bubble; capture-phase listener on document must catch it
+    video.dispatchEvent(new Event('loadeddata', { bubbles: false }));
+
+    await vi.advanceTimersByTimeAsync(149);
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sendMessageMock).toHaveBeenCalledTimes(2);
+    expect(sendMessageMock).toHaveBeenLastCalledWith({
+      type: 'PAGE_PREVIEW_UPDATED',
+      target: 'background',
+      pagePreview: { thumbnailDataUrl: 'data:image/jpeg;base64,decodedframe' },
+      entries: [
+        {
+          url: 'https://cdn.example.com/video.mp4',
+          thumbnailDataUrl: 'data:image/jpeg;base64,decodedframe',
+        },
+      ],
+    });
+
+    // Subsequent loadeddata with identical thumbnail should not spam PAGE_PREVIEW_UPDATED
+    video.dispatchEvent(new Event('loadeddata', { bubbles: false }));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sendMessageMock).toHaveBeenCalledTimes(2);
+
+    detector.disconnect();
+  });
+
+  it('focusPageVideo scrolls and briefly highlights matching or largest video, and handles CONTENT_FOCUS_VIDEO', async () => {
+    expect(focusPageVideo(document)).toBe(false);
+
+    const smallVideo = document.createElement('video');
+    smallVideo.style.outline = '1px dashed gray';
+    const initialOutline = smallVideo.style.outline;
+    const smallSource = document.createElement('source');
+    smallSource.setAttribute('src', 'https://cdn.example.com/small.mp4');
+    smallVideo.appendChild(smallSource);
+    const smallScroll = vi.fn();
+    smallVideo.scrollIntoView = smallScroll;
+    smallVideo.getBoundingClientRect = () => ({ width: 200, height: 100 } as DOMRect);
+
+    const largeVideo = document.createElement('video');
+    largeVideo.setAttribute('src', 'https://cdn.example.com/large.mp4');
+    const largeScroll = vi.fn();
+    largeVideo.scrollIntoView = largeScroll;
+    largeVideo.getBoundingClientRect = () => ({ width: 800, height: 450 } as DOMRect);
+
+    document.body.appendChild(smallVideo);
+    document.body.appendChild(largeVideo);
+
+    const handler = createDetectorMessageHandler(document);
+    const sendResponse = vi.fn();
+    handler(
+      {
+        type: 'CONTENT_FOCUS_VIDEO',
+        target: 'content',
+        url: 'https://cdn.example.com/small.mp4',
+      },
+      {},
+      sendResponse,
+    );
+
+    expect(sendResponse).toHaveBeenCalledWith({ ok: true, focused: true });
+    expect(smallScroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+    expect(smallVideo.style.outline).toContain('3px');
+    expect(smallVideo.style.outline).toContain('solid');
+    expect(smallVideo.style.outline.toLowerCase()).toContain('#2563eb');
+    expect(largeScroll).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(smallVideo.style.outline).toBe(initialOutline);
+
+    // Without URL, picks largest video
+    expect(focusPageVideo(document)).toBe(true);
+    expect(largeScroll).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+    expect(largeVideo.style.outline).toContain('3px');
+
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(largeVideo.style.outline).toBe('');
   });
 });

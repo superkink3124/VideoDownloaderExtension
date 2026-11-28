@@ -64,6 +64,8 @@ function makeMediaItem(overrides: Partial<MediaItem> = {}): MediaItem {
     title: overrides.title,
     referer: overrides.referer,
     origin: overrides.origin,
+    thumbnailDataUrl: overrides.thumbnailDataUrl,
+    posterUrl: overrides.posterUrl,
   };
 }
 
@@ -292,6 +294,80 @@ describe('TabStateStore', () => {
 
     await store2.clearTab(12);
     expect(await store2.getTabBaseUrl(12)).toBeUndefined();
+  });
+
+  it('persists tab preview in chrome.storage.session and clears it on clearTab and non-hash navigation', async () => {
+    const store1 = new TabStateStore();
+    await store1.setTabBaseUrl(12, 'https://site.test/watch?v=1');
+    await store1.setTabPreview(12, {
+      thumbnailDataUrl: 'data:image/jpeg;base64,thumb1',
+      posterUrl: 'https://cdn.test/poster.jpg',
+    });
+
+    const store2 = new TabStateStore();
+    expect(await store2.getTabPreview(12)).toEqual({
+      thumbnailDataUrl: 'data:image/jpeg;base64,thumb1',
+      posterUrl: 'https://cdn.test/poster.jpg',
+    });
+
+    // Hash-only navigation preserves preview
+    expect(await store2.handleTabUrlChange(12, 'https://site.test/watch?v=1#t=42')).toBe(false);
+    expect(await store2.getTabPreview(12)).toEqual({
+      thumbnailDataUrl: 'data:image/jpeg;base64,thumb1',
+      posterUrl: 'https://cdn.test/poster.jpg',
+    });
+
+    // Real navigation clears preview
+    expect(await store2.handleTabUrlChange(12, 'https://site.test/watch?v=2')).toBe(true);
+    expect(await store2.getTabPreview(12)).toBeUndefined();
+
+    // clearTab also clears preview
+    await store2.setTabPreview(12, { posterUrl: 'https://cdn.test/poster2.jpg' });
+    expect(await store2.getTabPreview(12)).toEqual({ posterUrl: 'https://cdn.test/poster2.jpg' });
+    await store2.clearTab(12);
+    expect(await store2.getTabPreview(12)).toBeUndefined();
+  });
+
+  it('upgrades thumbnailDataUrl and posterUrl via mergeMediaItem without clobbering existing thumbnails', async () => {
+    const store = new TabStateStore();
+
+    await store.addMediaItems(15, [
+      makeMediaItem({
+        id: 'net-1',
+        tabId: 15,
+        url: 'https://cdn.example.com/movie.mp4',
+        source: 'network',
+        detectedAt: 1000,
+      }),
+    ]);
+
+    const upgraded = await store.addMediaItems(15, [
+      makeMediaItem({
+        id: 'dom-1',
+        tabId: 15,
+        url: 'https://cdn.example.com/movie.mp4#t=5',
+        source: 'dom',
+        thumbnailDataUrl: 'data:image/jpeg;base64,frame1',
+        posterUrl: 'https://cdn.example.com/poster.jpg',
+        detectedAt: 2000,
+      }),
+    ]);
+
+    expect(upgraded[0].thumbnailDataUrl).toBe('data:image/jpeg;base64,frame1');
+    expect(upgraded[0].posterUrl).toBe('https://cdn.example.com/poster.jpg');
+
+    const afterSparse = await store.addMediaItems(15, [
+      makeMediaItem({
+        id: 'net-2',
+        tabId: 15,
+        url: 'https://cdn.example.com/movie.mp4',
+        source: 'network',
+        detectedAt: 3000,
+      }),
+    ]);
+
+    expect(afterSparse[0].thumbnailDataUrl).toBe('data:image/jpeg;base64,frame1');
+    expect(afterSparse[0].posterUrl).toBe('https://cdn.example.com/poster.jpg');
   });
 });
 

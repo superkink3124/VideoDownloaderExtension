@@ -1,11 +1,12 @@
 import { normalizeMediaUrl } from '../shared/mediaClassifier';
-import type { ActiveDownloadJob, MediaItem } from '../shared/types';
+import type { ActiveDownloadJob, MediaItem, VideoPreviewMedia } from '../shared/types';
 
 export const MAX_ITEMS_PER_TAB = 50;
 
 const TAB_ITEMS_KEY_PREFIX = 'tab_media:';
 const TAB_TITLE_KEY_PREFIX = 'tab_title:';
 const TAB_URL_KEY_PREFIX = 'tab_url:';
+const TAB_PREVIEW_KEY_PREFIX = 'tab_preview:';
 const ACTIVE_JOBS_STORAGE_KEY = 'active_download_jobs';
 
 class KeyedMutex {
@@ -47,6 +48,8 @@ function getActionApi(override?: ActionBadgeLike): ActionBadgeLike | undefined {
 }
 
 function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
+  const thumbnailDataUrl = incoming.thumbnailDataUrl || existing.thumbnailDataUrl;
+  const posterUrl = incoming.posterUrl || existing.posterUrl;
   return {
     id: existing.id,
     tabId: existing.tabId,
@@ -60,6 +63,8 @@ function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
     origin: incoming.origin || existing.origin,
     detectedAt: Math.max(existing.detectedAt, incoming.detectedAt),
     source: existing.source === 'network' || incoming.source === 'network' ? 'network' : existing.source,
+    ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+    ...(posterUrl ? { posterUrl } : {}),
   };
 }
 
@@ -87,6 +92,10 @@ export class TabStateStore {
 
   private urlKey(tabId: number): string {
     return `${TAB_URL_KEY_PREFIX}${tabId}`;
+  }
+
+  private previewKey(tabId: number): string {
+    return `${TAB_PREVIEW_KEY_PREFIX}${tabId}`;
   }
 
   private async setBadgeCount(tabId: number, count: number): Promise<void> {
@@ -168,9 +177,10 @@ export class TabStateStore {
     const itemsKey = this.itemsKey(tabId);
     const titleKey = this.titleKey(tabId);
     const urlKey = this.urlKey(tabId);
+    const previewKey = this.previewKey(tabId);
     await this.mutex.run(`tab:${tabId}`, async () => {
       const storage = getSessionStorage(this.storageOverride);
-      await storage.remove([itemsKey, titleKey, urlKey]);
+      await storage.remove([itemsKey, titleKey, urlKey, previewKey]);
       await this.setBadgeCount(tabId, 0);
     });
   }
@@ -226,6 +236,7 @@ export class TabStateStore {
     const itemsKey = this.itemsKey(tabId);
     const titleKey = this.titleKey(tabId);
     const urlKey = this.urlKey(tabId);
+    const previewKey = this.previewKey(tabId);
 
     return this.mutex.run(`tab:${tabId}`, async () => {
       const storage = getSessionStorage(this.storageOverride);
@@ -237,10 +248,57 @@ export class TabStateStore {
       if (prevBaseUrl === nextBaseUrl) {
         return false;
       }
-      await storage.remove([itemsKey, titleKey]);
+      await storage.remove([itemsKey, titleKey, previewKey]);
       await storage.set({ [urlKey]: nextBaseUrl });
       await this.setBadgeCount(tabId, 0);
       return true;
+    });
+  }
+
+  async setTabPreview(tabId: number, preview: VideoPreviewMedia): Promise<void> {
+    if (tabId < 0) {
+      return;
+    }
+    const incomingThumb = preview.thumbnailDataUrl;
+    const incomingPoster = preview.posterUrl;
+    if (!incomingThumb && !incomingPoster) {
+      return;
+    }
+    const previewKey = this.previewKey(tabId);
+    await this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(previewKey);
+      const existing = stored[previewKey] as VideoPreviewMedia | undefined;
+      const thumbnailDataUrl = incomingThumb || existing?.thumbnailDataUrl;
+      const posterUrl = incomingPoster || existing?.posterUrl;
+      const merged: VideoPreviewMedia = {
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+        ...(posterUrl ? { posterUrl } : {}),
+      };
+      await storage.set({ [previewKey]: merged });
+    });
+  }
+
+  async getTabPreview(tabId: number): Promise<VideoPreviewMedia | undefined> {
+    if (tabId < 0) {
+      return undefined;
+    }
+    const previewKey = this.previewKey(tabId);
+    return this.mutex.run(`tab:${tabId}`, async () => {
+      const storage = getSessionStorage(this.storageOverride);
+      const stored = await storage.get(previewKey);
+      const raw = stored[previewKey];
+      if (!raw || typeof raw !== 'object') {
+        return undefined;
+      }
+      const candidate = raw as VideoPreviewMedia;
+      if (!candidate.thumbnailDataUrl && !candidate.posterUrl) {
+        return undefined;
+      }
+      return {
+        ...(candidate.thumbnailDataUrl ? { thumbnailDataUrl: candidate.thumbnailDataUrl } : {}),
+        ...(candidate.posterUrl ? { posterUrl: candidate.posterUrl } : {}),
+      };
     });
   }
 
