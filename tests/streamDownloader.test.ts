@@ -1448,6 +1448,175 @@ describe('offscreen message handler', () => {
     expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:chrome-extension://test/job-1');
   });
 
+  it('keeps OFFSCREEN_REVOKE_BLOB and OFFSCREEN_CANCEL_DOWNLOAD open until OPFS cleanup completes', async () => {
+    const playlistUrl = 'https://cdn.example.com/offscreen-opfs-sync/prog.m3u8';
+    const segUrl = 'https://cdn.example.com/offscreen-opfs-sync/seg0.ts';
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:4',
+      '#EXTINF:2.0,',
+      'seg0.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      createRouteFetch({
+        [playlistUrl]: playlist,
+        [segUrl]: buildValidTsSegment({ startPts: 0 }),
+      }),
+    );
+
+    const sentMessages: RuntimeMessage[] = [];
+    vi.stubGlobal('chrome', {
+      runtime: {
+        sendMessage: vi.fn(async (msg: RuntimeMessage) => {
+          sentMessages.push(msg);
+          return undefined;
+        }),
+        onMessage: { addListener: vi.fn() },
+      },
+    });
+
+    const OriginalBlob = globalThis.Blob;
+    class RangeThrowingVideoBlob extends OriginalBlob {
+      constructor(parts?: BlobPart[], options?: BlobPropertyBag) {
+        super(parts, options);
+        if (options?.type === 'video/mp4') {
+          throw new RangeError('Blob range exceeded');
+        }
+      }
+    }
+    vi.stubGlobal('Blob', RangeThrowingVideoBlob as unknown as typeof Blob);
+
+    let resolveRemove!: () => void;
+    const removeDone = new Promise<void>((res) => {
+      resolveRemove = res;
+    });
+    const removeEntry = vi.fn(() => removeDone);
+    const mockFile = new OriginalBlob([new Uint8Array([1, 2, 3, 4])]);
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: vi.fn().mockResolvedValue({
+          getFileHandle: vi.fn().mockResolvedValue({
+            createWritable: vi.fn().mockResolvedValue({
+              write: vi.fn().mockResolvedValue(undefined),
+              close: vi.fn().mockResolvedValue(undefined),
+            }),
+            getFile: vi.fn().mockResolvedValue(mockFile),
+          }),
+          removeEntry,
+        }),
+      },
+    });
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:chrome-extension://test/opfs-1');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_START_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-revoke-job',
+        itemId: 'item-opfs-1',
+        tabId: 42,
+        url: playlistUrl,
+        kind: 'hls',
+        title: 'OPFS Revoke Test',
+      } satisfies RuntimeMessage,
+      {},
+      vi.fn(),
+    );
+
+    await vi.waitFor(() => {
+      expect(sentMessages.some((m) => m.type === 'OFFSCREEN_BLOB_READY')).toBe(true);
+    });
+
+    const revokeResponse = vi.fn();
+    const revokeKeepOpen = handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_REVOKE_BLOB',
+        target: 'offscreen',
+        jobId: 'opfs-revoke-job',
+      } satisfies RuntimeMessage,
+      {},
+      revokeResponse,
+    );
+    expect(revokeKeepOpen).toBe(true);
+    expect(removeEntry).toHaveBeenCalledWith('vde-opfs-revoke-job.tmp');
+    expect(revokeResponse).not.toHaveBeenCalled();
+
+    resolveRemove();
+    await vi.waitFor(() => {
+      expect(revokeResponse).toHaveBeenCalledWith({ ok: true });
+    });
+
+    // Now verify OFFSCREEN_CANCEL_DOWNLOAD mid-OPFS-write waits for cleanup before responding.
+    let writeStartedResolve!: () => void;
+    const writeStarted = new Promise<void>((res) => {
+      writeStartedResolve = res;
+    });
+    let allowWriteResolve!: () => void;
+    const allowWrite = new Promise<void>((res) => {
+      allowWriteResolve = res;
+    });
+    const abortWritable = vi.fn().mockResolvedValue(undefined);
+    const removeCancelEntry = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', {
+      storage: {
+        getDirectory: vi.fn().mockResolvedValue({
+          getFileHandle: vi.fn().mockResolvedValue({
+            createWritable: vi.fn().mockResolvedValue({
+              write: vi.fn(async () => {
+                writeStartedResolve();
+                await allowWrite;
+              }),
+              abort: abortWritable,
+              close: vi.fn().mockResolvedValue(undefined),
+            }),
+          }),
+          removeEntry: removeCancelEntry,
+        }),
+      },
+    });
+
+    handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_START_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-cancel-job',
+        itemId: 'item-opfs-2',
+        tabId: 42,
+        url: playlistUrl,
+        kind: 'hls',
+        title: 'OPFS Cancel Test',
+      } satisfies RuntimeMessage,
+      {},
+      vi.fn(),
+    );
+
+    await writeStarted;
+    const cancelResponse = vi.fn();
+    const cancelKeepOpen = handleOffscreenMessage(
+      {
+        type: 'OFFSCREEN_CANCEL_DOWNLOAD',
+        target: 'offscreen',
+        jobId: 'opfs-cancel-job',
+      } satisfies RuntimeMessage,
+      {},
+      cancelResponse,
+    );
+    expect(cancelKeepOpen).toBe(true);
+    expect(cancelResponse).not.toHaveBeenCalled();
+
+    allowWriteResolve();
+    await vi.waitFor(() => {
+      expect(cancelResponse).toHaveBeenCalledWith({ ok: true });
+    });
+    expect(abortWritable).toHaveBeenCalledTimes(1);
+    expect(removeCancelEntry).toHaveBeenCalledWith('vde-opfs-cancel-job.tmp');
+    expect(sentMessages.some((m) => m.type === 'OFFSCREEN_JOB_ERROR')).toBe(false);
+  });
+
   it('handles OFFSCREEN_CANCEL_DOWNLOAD cleanly without emitting OFFSCREEN_JOB_ERROR', async () => {
     const playlistUrl = 'https://cdn.example.com/offscreen-cancel/prog.m3u8';
     const segUrl = 'https://cdn.example.com/offscreen-cancel/seg0.ts';

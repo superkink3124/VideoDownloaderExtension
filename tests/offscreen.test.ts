@@ -94,4 +94,150 @@ describe('offscreen blob assembly', () => {
     ).toBe(false);
     expect(sendResponse).not.toHaveBeenCalled();
   });
+
+  it('re-slices subarray views and SharedArrayBuffer views into independent ArrayBuffer parts and falls back on non-finite maxPartBytes', async () => {
+    const backing = new Uint8Array([10, 20, 30, 40, 50]);
+    const subView = backing.subarray(1, 4); // [20, 30, 40], byteOffset = 1
+    const partsSeen: Uint8Array[] = [];
+
+    class InspectableBlob extends Blob {
+      constructor(parts?: BlobPart[], options?: BlobPropertyBag) {
+        super(parts, options);
+        for (const p of parts ?? []) {
+          if (p instanceof Uint8Array) {
+            partsSeen.push(p);
+          }
+        }
+      }
+    }
+
+    const inputs: Uint8Array[] = [subView];
+    if (typeof SharedArrayBuffer !== 'undefined') {
+      const sab = new SharedArrayBuffer(3);
+      const sabView = new Uint8Array(sab);
+      sabView.set([60, 70, 80]);
+      inputs.push(sabView);
+    }
+
+    const built = await buildDownloadBlob(inputs, 'video/mp4', 'job-subarray', {
+      maxPartBytes: Number.NaN,
+      BlobCtor: InspectableBlob,
+    });
+
+    expect(partsSeen.length).toBe(inputs.length);
+    for (const part of partsSeen) {
+      expect(part.buffer).toBeInstanceOf(ArrayBuffer);
+      expect(part.byteOffset).toBe(0);
+      expect(part.byteLength).toBe(part.buffer.byteLength);
+    }
+    const bytes = new Uint8Array(await built.blob.arrayBuffer());
+    expect(Array.from(bytes)).toEqual(
+      typeof SharedArrayBuffer !== 'undefined'
+        ? [20, 30, 40, 60, 70, 80]
+        : [20, 30, 40],
+    );
+  });
+
+  it('cleans up OPFS temp file if createWritable or getFile throws', async () => {
+    class ThrowingBlob {
+      constructor() {
+        throw new RangeError('Blob range exceeded');
+      }
+    }
+
+    const removeOnWritableFail = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      buildDownloadBlob([new Uint8Array([1, 2])], 'video/mp4', 'job-create-fail', {
+        BlobCtor: ThrowingBlob as unknown as typeof Blob,
+        storage: {
+          getDirectory: vi.fn().mockResolvedValue({
+            getFileHandle: vi.fn().mockResolvedValue({
+              createWritable: vi.fn().mockRejectedValue(new Error('QuotaExceededError')),
+            }),
+            removeEntry: removeOnWritableFail,
+          }),
+        } as unknown as StorageManager,
+      }),
+    ).rejects.toThrow('QuotaExceededError');
+    expect(removeOnWritableFail).toHaveBeenCalledWith('vde-job-create-fail.tmp');
+
+    const removeOnGetFileFail = vi.fn().mockResolvedValue(undefined);
+    await expect(
+      buildDownloadBlob([new Uint8Array([1, 2])], 'video/mp4', 'job-getfile-fail', {
+        BlobCtor: ThrowingBlob as unknown as typeof Blob,
+        storage: {
+          getDirectory: vi.fn().mockResolvedValue({
+            getFileHandle: vi.fn().mockResolvedValue({
+              createWritable: vi.fn().mockResolvedValue({
+                write: vi.fn().mockResolvedValue(undefined),
+                close: vi.fn().mockResolvedValue(undefined),
+              }),
+              getFile: vi.fn().mockRejectedValue(new Error('ReadFailed')),
+            }),
+            removeEntry: removeOnGetFileFail,
+          }),
+        } as unknown as StorageManager,
+      }),
+    ).rejects.toThrow('ReadFailed');
+    expect(removeOnGetFileFail).toHaveBeenCalledWith('vde-job-getfile-fail.tmp');
+  });
+
+  it('aborts OPFS write loop early and removes temp file when aborted', async () => {
+    class ThrowingBlob {
+      constructor() {
+        throw new RangeError('Blob range exceeded');
+      }
+    }
+
+    const controller = new AbortController();
+    const written: Uint8Array[] = [];
+    const abortFn = vi.fn().mockResolvedValue(undefined);
+    const removeEntry = vi.fn().mockResolvedValue(undefined);
+
+    await expect(
+      buildDownloadBlob(
+        [new Uint8Array([1, 2]), new Uint8Array([3, 4])],
+        'video/mp4',
+        'job-abort-opfs',
+        {
+          BlobCtor: ThrowingBlob as unknown as typeof Blob,
+          signal: controller.signal,
+          storage: {
+            getDirectory: vi.fn().mockResolvedValue({
+              getFileHandle: vi.fn().mockResolvedValue({
+                createWritable: vi.fn().mockResolvedValue({
+                  write: vi.fn(async (data: Uint8Array) => {
+                    written.push(new Uint8Array(data));
+                    controller.abort();
+                  }),
+                  abort: abortFn,
+                  close: vi.fn().mockResolvedValue(undefined),
+                }),
+              }),
+              removeEntry,
+            }),
+          } as unknown as StorageManager,
+        },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(written).toHaveLength(1);
+    expect(abortFn).toHaveBeenCalledTimes(1);
+    expect(removeEntry).toHaveBeenCalledWith('vde-job-abort-opfs.tmp');
+  });
+
+  it('rethrows the original Blob error when OPFS storage is unavailable', async () => {
+    class ThrowingBlob {
+      constructor() {
+        throw new RangeError('Original Blob RangeError');
+      }
+    }
+
+    await expect(
+      buildDownloadBlob([new Uint8Array([1, 2])], 'video/mp4', 'job-no-opfs', {
+        BlobCtor: ThrowingBlob as unknown as typeof Blob,
+        storage: {} as unknown as StorageManager,
+      }),
+    ).rejects.toThrow('Original Blob RangeError');
+  });
 });

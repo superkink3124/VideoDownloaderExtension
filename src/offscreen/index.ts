@@ -9,6 +9,7 @@ export interface BuildDownloadBlobOptions {
   maxPartBytes?: number;
   BlobCtor?: typeof Blob;
   storage?: Pick<StorageManager, 'getDirectory'>;
+  signal?: AbortSignal;
 }
 
 export interface BuiltDownloadBlob {
@@ -17,8 +18,18 @@ export interface BuiltDownloadBlob {
 }
 
 const activeJobs = new Map<string, AbortController>();
+const activeJobPromises = new Map<string, Promise<void>>();
 const blobUrls = new Map<string, string>();
 const blobCleanups = new Map<string, () => Promise<void>>();
+
+function createAbortError(): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException('The operation was aborted.', 'AbortError');
+  }
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
 
 function isAbortError(error: unknown): boolean {
   return (
@@ -38,7 +49,10 @@ function splitChunksForBlob(
   chunks: Uint8Array[],
   maxPartBytes: number,
 ): Uint8Array<ArrayBuffer>[] {
-  const limit = Math.max(1, Math.floor(maxPartBytes));
+  const limit =
+    typeof maxPartBytes === 'number' && Number.isFinite(maxPartBytes)
+      ? Math.max(1, Math.floor(maxPartBytes))
+      : DEFAULT_MAX_BLOB_PART_BYTES;
   const parts: Uint8Array<ArrayBuffer>[] = [];
 
   for (let i = 0; i < chunks.length; i += 1) {
@@ -98,27 +112,42 @@ export async function buildDownloadBlob(
     const safeJobId = jobId.replace(/[^a-zA-Z0-9_-]/g, '_');
     const tempFilename = `vde-${safeJobId}.tmp`;
     const root = await storageApi.getDirectory();
-    const fileHandle = await root.getFileHandle(tempFilename, { create: true });
-    const writable = await fileHandle.createWritable();
+    let writable: FileSystemWritableFileStream | undefined;
     try {
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
+      const fileHandle = await root.getFileHandle(tempFilename, { create: true });
+      writable = await fileHandle.createWritable();
       for (let i = 0; i < parts.length; i += 1) {
+        if (options.signal?.aborted) {
+          throw createAbortError();
+        }
         await writable.write(parts[i]);
         parts[i] = new Uint8Array(0);
       }
+      if (options.signal?.aborted) {
+        throw createAbortError();
+      }
       await writable.close();
-    } catch (writeError) {
-      await writable.close().catch(() => undefined);
-      await root.removeEntry(tempFilename).catch(() => undefined);
-      throw writeError;
-    }
+      writable = undefined;
 
-    const file = await fileHandle.getFile();
-    return {
-      blob: file,
-      cleanup: async () => {
-        await root.removeEntry(tempFilename).catch(() => undefined);
-      },
-    };
+      const file = await fileHandle.getFile();
+      return {
+        blob: file,
+        cleanup: async () => {
+          await root.removeEntry(tempFilename).catch(() => undefined);
+        },
+      };
+    } catch (opfsError) {
+      if (writable) {
+        await (typeof writable.abort === 'function'
+          ? writable.abort().catch(() => writable?.close().catch(() => undefined))
+          : writable.close().catch(() => undefined));
+      }
+      await root.removeEntry(tempFilename).catch(() => undefined);
+      throw opfsError;
+    }
   }
 }
 
@@ -187,6 +216,7 @@ async function runDownloadJob(
       result.chunks,
       result.mimeType,
       message.jobId,
+      { signal: controller.signal },
     );
     pendingCleanup = built.cleanup;
 
@@ -265,25 +295,42 @@ export function handleOffscreenMessage(
       }
       const controller = new AbortController();
       activeJobs.set(msg.jobId, controller);
-      void runDownloadJob(msg, controller);
+      const jobPromise = runDownloadJob(msg, controller).finally(() => {
+        if (activeJobPromises.get(msg.jobId) === jobPromise) {
+          activeJobPromises.delete(msg.jobId);
+        }
+      });
+      activeJobPromises.set(msg.jobId, jobPromise);
       sendResponse({ ok: true });
       return false;
     }
 
     case 'OFFSCREEN_CANCEL_DOWNLOAD': {
       const controller = activeJobs.get(msg.jobId);
+      const pendingPromise = activeJobPromises.get(msg.jobId);
       if (controller) {
         controller.abort();
         activeJobs.delete(msg.jobId);
+      }
+      if (pendingPromise) {
+        void pendingPromise.finally(() => sendResponse({ ok: true }));
+        return true;
       }
       sendResponse({ ok: true });
       return false;
     }
 
     case 'OFFSCREEN_REVOKE_BLOB': {
-      void revokeJobBlob(msg.jobId);
-      sendResponse({ ok: true });
-      return false;
+      const pendingPromise = activeJobPromises.get(msg.jobId);
+      if (pendingPromise) {
+        void pendingPromise
+          .catch(() => undefined)
+          .then(() => revokeJobBlob(msg.jobId))
+          .finally(() => sendResponse({ ok: true }));
+        return true;
+      }
+      void revokeJobBlob(msg.jobId).finally(() => sendResponse({ ok: true }));
+      return true;
     }
 
     default:
