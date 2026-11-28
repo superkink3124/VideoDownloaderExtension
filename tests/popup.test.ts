@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { initPopup, sortMediaItems, type TabStateResponse } from '../src/popup/index';
 import type {
+  HlsLoaderCallbacks,
+  HlsLoaderConfig,
+  HlsLoaderContext,
+  HlsStaticLike,
+} from '../src/popup/previewPlayer';
+import type {
   ActiveDownloadJob,
   ManifestInspectionResult,
   MediaItem,
@@ -19,6 +25,8 @@ function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
     mimeType: overrides.mimeType,
     sizeBytes: overrides.sizeBytes,
     title: overrides.title,
+    thumbnailDataUrl: overrides.thumbnailDataUrl,
+    posterUrl: overrides.posterUrl,
   };
 }
 
@@ -32,12 +40,17 @@ function setupPopupHarness(initialState: TabStateResponse) {
     isDrm: false,
     variants: [],
   };
+  let previewSeq = 0;
 
   const listeners: Array<
     (message: unknown, sender: unknown, sendResponse: (res?: unknown) => void) => boolean | void
   > = [];
   const sentMessages: RuntimeMessage[] = [];
   const writeText = vi.fn(async () => undefined);
+  const createdPorts: Array<{
+    name: string;
+    disconnect: ReturnType<typeof vi.fn>;
+  }> = [];
 
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -70,9 +83,31 @@ function setupPopupHarness(initialState: TabStateResponse) {
       case 'CANCEL_DOWNLOAD':
         state.jobs = state.jobs.filter((j) => j.jobId !== message.jobId);
         return { ok: true };
+      case 'START_PREVIEW': {
+        previewSeq += 1;
+        return { ok: true, previewId: `preview-${previewSeq}`, ruleIds: [previewSeq] };
+      }
+      case 'ENSURE_PREVIEW_HEADER_RULES':
+        return { ok: true };
+      case 'STOP_PREVIEW':
+        return { ok: true };
+      case 'FOCUS_PAGE_VIDEO':
+        return { ok: true, focused: true };
       default:
         return undefined;
     }
+  });
+
+  const connect = vi.fn((connectInfo?: { name?: string }) => {
+    const port = {
+      name: connectInfo?.name ?? '',
+      disconnect: vi.fn(),
+      onDisconnect: {
+        addListener: vi.fn(),
+      },
+    };
+    createdPorts.push(port);
+    return port;
   });
 
   const chromeMock = {
@@ -80,6 +115,7 @@ function setupPopupHarness(initialState: TabStateResponse) {
       query: vi.fn(async () => [{ id: 5, active: true, url: 'https://watch.example.com/' }]),
     },
     runtime: {
+      connect,
       sendMessage,
       onMessage: {
         addListener: vi.fn((fn) => {
@@ -99,6 +135,8 @@ function setupPopupHarness(initialState: TabStateResponse) {
     sentMessages,
     sendMessage,
     writeText,
+    connect,
+    createdPorts,
     setState: (next: TabStateResponse) => {
       state = structuredClone(next);
     },
@@ -544,5 +582,341 @@ describe('popup UI', () => {
       expect(h.root.querySelector('select.variant-select')).not.toBeNull(),
     );
     expect(h.root.textContent).not.toContain('Network timeout while loading manifest.');
+  });
+
+  it('renders video thumbnails with item/tab fallback, SVG fallback on error, and omits thumbnails on audio items', async () => {
+    const h = setupPopupHarness({
+      preview: {
+        thumbnailDataUrl: 'data:image/jpeg;base64,TABTHUMB',
+        posterUrl: 'https://cdn.example.com/tab-poster.jpg',
+      },
+      items: [
+        makeItem({
+          id: 'vid-own',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Own Thumb',
+          thumbnailDataUrl: 'data:image/jpeg;base64,OWNTHUMB',
+          posterUrl: 'https://cdn.example.com/own-poster.jpg',
+          detectedAt: 4000,
+        }),
+        makeItem({
+          id: 'vid-tab-fallback',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Tab Thumb Fallback',
+          posterUrl: 'https://cdn.example.com/item-poster.jpg',
+          detectedAt: 3000,
+        }),
+        makeItem({
+          id: 'aud-1',
+          kind: 'direct',
+          extension: 'mp3',
+          mimeType: 'audio/mpeg',
+          title: 'Podcast Audio',
+          detectedAt: 2000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const ownCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="vid-own"]')!;
+    const ownImg = ownCard.querySelector<HTMLImageElement>('.media-thumb img')!;
+    expect(ownImg).not.toBeNull();
+    expect(ownImg.src).toBe('data:image/jpeg;base64,OWNTHUMB');
+
+    const fallbackCard = h.root.querySelector<HTMLElement>(
+      '.media-card[data-item-id="vid-tab-fallback"]',
+    )!;
+    const fallbackImg = fallbackCard.querySelector<HTMLImageElement>('.media-thumb img')!;
+    expect(fallbackImg).not.toBeNull();
+    expect(fallbackImg.src).toBe('data:image/jpeg;base64,TABTHUMB');
+
+    // Image load error swaps to inline SVG placeholder
+    fallbackImg.dispatchEvent(new Event('error'));
+    expect(fallbackCard.querySelector('.media-thumb img')).toBeNull();
+    expect(fallbackCard.querySelector('.media-thumb svg')).not.toBeNull();
+
+    // Audio item has no thumbnail slot and no Preview button
+    const audioCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="aud-1"]')!;
+    expect(audioCard.querySelector('.media-thumb')).toBeNull();
+    expect(audioCard.querySelector('button[data-action="preview"]')).toBeNull();
+
+    // Also test poster fallback when neither item nor tab has thumbnailDataUrl
+    const hPoster = setupPopupHarness({
+      preview: { posterUrl: 'https://cdn.example.com/tab-poster.jpg' },
+      items: [
+        makeItem({
+          id: 'vid-item-poster',
+          kind: 'hls',
+          extension: 'm3u8',
+          url: 'https://cdn.example.com/p1.m3u8',
+          posterUrl: 'https://cdn.example.com/item-poster.jpg',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'vid-tab-poster',
+          kind: 'direct',
+          extension: 'mp4',
+          url: 'https://cdn.example.com/p2.mp4',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(hPoster.root, { chrome: hPoster.chromeMock as unknown as typeof chrome });
+
+    const itemPosterImg = hPoster.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-item-poster"] .media-thumb img',
+    )!;
+    const tabPosterImg = hPoster.root.querySelector<HTMLImageElement>(
+      '.media-card[data-item-id="vid-tab-poster"] .media-thumb img',
+    )!;
+    expect(itemPosterImg.src).toBe('https://cdn.example.com/item-poster.jpg');
+    expect(tabPosterImg.src).toBe('https://cdn.example.com/tab-poster.jpg');
+  });
+
+  it('mounts on-demand direct/HLS preview with header rules, closes previous preview on switch, and sends STOP_PREVIEW on Close', async () => {
+    class FakeLoader {
+      load(
+        _context: HlsLoaderContext,
+        _config: HlsLoaderConfig,
+        _callbacks: HlsLoaderCallbacks,
+      ): void {}
+    }
+
+    class FakeHls {
+      static Events = { ERROR: 'hlsError' };
+      static DefaultConfig = { loader: FakeLoader };
+      static isSupported = vi.fn(() => true);
+      readonly config: { loader?: new () => { load: FakeLoader['load'] } };
+      constructor(config: { loader?: new () => { load: FakeLoader['load'] } } = {}) {
+        this.config = config;
+      }
+      on(): void {}
+      loadSource(url: string): void {
+        const LoaderCtor = this.config.loader!;
+        const loader = new LoaderCtor();
+        loader.load(
+          { url, responseType: 'text', type: 'manifest' },
+          { loadPolicy: {} },
+          { onSuccess: vi.fn(), onError: vi.fn(), onTimeout: vi.fn() },
+        );
+      }
+      attachMedia(): void {}
+      destroy(): void {}
+    }
+
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'hls-1',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'HLS Video',
+          url: 'https://cdn.example.com/master.m3u8',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'dir-1',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Direct Video',
+          url: 'https://cdn.example.com/direct.mp4',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, {
+      chrome: h.chromeMock as unknown as typeof chrome,
+      HlsImpl: FakeHls as unknown as HlsStaticLike,
+    });
+
+    // No <video> mounted until Preview is clicked
+    expect(h.root.querySelector('video')).toBeNull();
+
+    // Open direct preview first
+    const directCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dir-1"]')!;
+    directCard.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+
+    await vi.waitFor(() =>
+      expect(directCard.querySelector('.preview-panel video')).not.toBeNull(),
+    );
+    expect(h.sentMessages).toContainEqual({
+      type: 'START_PREVIEW',
+      target: 'background',
+      tabId: 5,
+      itemId: 'dir-1',
+      extraUrls: ['https://cdn.example.com/direct.mp4'],
+    });
+    expect(directCard.querySelector('button[data-action="close"]')).not.toBeNull();
+
+    // Switch to HLS preview -> closes previous preview (STOP_PREVIEW) and mounts HLS preview
+    const hlsCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="hls-1"]')!;
+    hlsCard.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+
+    await vi.waitFor(() =>
+      expect(hlsCard.querySelector('.preview-panel video')).not.toBeNull(),
+    );
+    expect(directCard.querySelector('.preview-panel')).toBeNull();
+    expect(h.sentMessages).toContainEqual({
+      type: 'STOP_PREVIEW',
+      target: 'background',
+      previewId: 'preview-1',
+    });
+    expect(h.sentMessages).toContainEqual({
+      type: 'START_PREVIEW',
+      target: 'background',
+      tabId: 5,
+      itemId: 'hls-1',
+      extraUrls: ['https://cdn.example.com/master.m3u8'],
+    });
+    await vi.waitFor(() =>
+      expect(h.sentMessages).toContainEqual({
+        type: 'ENSURE_PREVIEW_HEADER_RULES',
+        target: 'background',
+        previewId: 'preview-2',
+        urls: ['https://cdn.example.com/master.m3u8'],
+      }),
+    );
+
+    // Clicking Close tears down video and sends STOP_PREVIEW
+    hlsCard.querySelector<HTMLButtonElement>('button[data-action="close"]')!.click();
+    await vi.waitFor(() =>
+      expect(h.sentMessages).toContainEqual({
+        type: 'STOP_PREVIEW',
+        target: 'background',
+        previewId: 'preview-2',
+      }),
+    );
+    expect(hlsCard.querySelector('.preview-panel')).toBeNull();
+    expect(h.root.querySelector('video')).toBeNull();
+  });
+
+  it('renders Focus button on dash items calling FOCUS_PAGE_VIDEO instead of Preview', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'dash-1',
+          kind: 'dash',
+          extension: 'mpd',
+          title: 'DASH Stream',
+          url: 'https://cdn.example.com/manifest.mpd',
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const dashCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dash-1"]')!;
+    expect(dashCard.querySelector('button[data-action="preview"]')).toBeNull();
+    const focusBtn = dashCard.querySelector<HTMLButtonElement>('button[data-action="focus"]')!;
+    expect(focusBtn).not.toBeNull();
+
+    focusBtn.click();
+    await vi.waitFor(() =>
+      expect(h.sentMessages).toContainEqual({
+        type: 'FOCUS_PAGE_VIDEO',
+        target: 'background',
+        tabId: 5,
+        url: 'https://cdn.example.com/manifest.mpd',
+      }),
+    );
+  });
+
+  it('preserves the active <video> DOM element instance across DOWNLOAD_PROGRESS and TAB_STATE_UPDATED', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'dir-active',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Active Preview Video',
+          url: 'https://cdn.example.com/active.mp4',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const card = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dir-active"]')!;
+    card.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+
+    await vi.waitFor(() => expect(card.querySelector('.preview-panel video')).not.toBeNull());
+    const videoBefore = card.querySelector('video')!;
+
+    // Emit DOWNLOAD_PROGRESS
+    h.emitMessage({
+      type: 'DOWNLOAD_PROGRESS',
+      target: 'popup',
+      progress: {
+        jobId: 'job-1',
+        itemId: 'dir-active',
+        tabId: 5,
+        status: 'downloading',
+        percent: 62,
+      },
+    });
+
+    expect(card.querySelector('video')).toBe(videoBefore);
+    expect(card.textContent).toContain('62%');
+
+    // Emit TAB_STATE_UPDATED that adds a higher-ranked HLS item ahead of dir-active
+    h.setState({
+      items: [
+        makeItem({
+          id: 'dir-active',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Active Preview Video',
+          url: 'https://cdn.example.com/active.mp4',
+          detectedAt: 1000,
+        }),
+        makeItem({
+          id: 'hls-new',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'New Top HLS',
+          url: 'https://cdn.example.com/top.m3u8',
+          detectedAt: 2000,
+        }),
+      ],
+      jobs: [
+        {
+          jobId: 'job-1',
+          itemId: 'dir-active',
+          tabId: 5,
+          filename: 'Active Preview Video.mp4',
+          ruleIds: [],
+          status: 'remuxing',
+          percent: 88,
+        },
+      ],
+    });
+    h.emitMessage({ type: 'TAB_STATE_UPDATED', target: 'popup', tabId: 5 });
+
+    await vi.waitFor(() => expect(h.root.textContent).toContain('New Top HLS'));
+    expect(h.root.querySelector('.media-card[data-item-id="dir-active"] video')).toBe(videoBefore);
+    expect(h.root.textContent).toContain('88%');
+  });
+
+  it('connects popup-preview port on initPopup and disconnects it on destroy()', async () => {
+    const h = setupPopupHarness({ items: [], jobs: [] });
+    const popup = await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    expect(h.connect).toHaveBeenCalledWith({ name: 'popup-preview' });
+    expect(h.createdPorts).toHaveLength(1);
+    expect(h.createdPorts[0].disconnect).not.toHaveBeenCalled();
+
+    popup.destroy();
+    expect(h.createdPorts[0].disconnect).toHaveBeenCalledTimes(1);
   });
 });

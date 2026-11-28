@@ -6,17 +6,47 @@ import type {
   ManifestInspectionResult,
   MediaItem,
   RuntimeMessage,
+  VideoPreviewMedia,
 } from '../shared/types.js';
+import { mountVideoPreview, type HlsStaticLike } from './previewPlayer.js';
 
 export interface TabStateResponse {
   items: MediaItem[];
   jobs: ActiveDownloadJob[];
   title?: string;
+  preview?: VideoPreviewMedia;
 }
 
 export interface PopupDeps {
   chrome?: typeof chrome;
+  HlsImpl?: HlsStaticLike;
 }
+
+interface ActivePreviewState {
+  itemId: string;
+  previewId?: string;
+  panelEl: HTMLDivElement;
+  player: { destroy: () => void };
+}
+
+interface CardNodes {
+  itemId: string;
+  card: HTMLElement;
+  headerEl: HTMLDivElement;
+  thumbEl?: HTMLDivElement;
+  renderedThumbSrc?: string;
+  thumbErrored: boolean;
+  metaEl: HTMLDivElement;
+  titleEl: HTMLDivElement;
+  badgesEl: HTMLDivElement;
+  urlEl: HTMLDivElement;
+  detailsEl: HTMLDivElement;
+  actionsEl: HTMLDivElement;
+  variantKey?: string;
+  variantSelect?: HTMLSelectElement;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
 const AUDIO_EXTENSIONS = new Set(['mp3', 'm4a', 'aac', 'ogg', 'wav', 'flac']);
 
@@ -112,7 +142,9 @@ function formatKindBadge(item: MediaItem): string {
   return isAudioItem(item) ? 'AUDIO' : 'VIDEO';
 }
 
-function formatJobStatusText(job: Pick<ActiveDownloadJob, 'status' | 'percent' | 'detail' | 'error'>): string {
+function formatJobStatusText(
+  job: Pick<ActiveDownloadJob, 'status' | 'percent' | 'detail' | 'error'>,
+): string {
   switch (job.status) {
     case 'queued':
       return `Queued (${job.percent}%)`;
@@ -161,6 +193,59 @@ function getInspectionWarning(result: ManifestInspectionResult): string | undefi
   return undefined;
 }
 
+function getSafeThumbnailUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  if (trimmed.startsWith('data:image/')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function createThumbPlaceholderSvg(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'media-thumb-placeholder');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const frame = document.createElementNS(SVG_NS, 'rect');
+  frame.setAttribute('x', '2.5');
+  frame.setAttribute('y', '4.5');
+  frame.setAttribute('width', '19');
+  frame.setAttribute('height', '15');
+  frame.setAttribute('rx', '2.5');
+  frame.setAttribute('stroke', 'currentColor');
+  frame.setAttribute('stroke-width', '1.75');
+
+  const play = document.createElementNS(SVG_NS, 'polygon');
+  play.setAttribute('points', '10,8.75 16,12 10,15.25');
+  play.setAttribute('fill', 'currentColor');
+
+  svg.append(frame, play);
+  return svg;
+}
+
+function isPreviewableItem(item: MediaItem): boolean {
+  return item.kind === 'hls' || (item.kind === 'direct' && !isAudioItem(item));
+}
+
+function buildVariantKey(inspection: ManifestInspectionResult): string {
+  return inspection.variants
+    .map((v) => `${v.id}:${v.label}:${v.supported ? '1' : '0'}:${v.unsupportedReason ?? ''}`)
+    .join('|');
+}
+
 /**
  * Mounts the Video Downloader popup UI into `root`, loads active tab state,
  * and subscribes to live background progress and tab state updates.
@@ -171,15 +256,24 @@ export async function initPopup(
 ): Promise<{ destroy: () => void }> {
   const chromeApi = deps.chrome ?? chrome;
 
+  let destroyed = false;
   let activeTabId: number | null = null;
   let items: MediaItem[] = [];
+  let tabPreview: VideoPreviewMedia | undefined;
   const jobsByItemId = new Map<string, ActiveDownloadJob>();
   const inspectionsByItemId = new Map<string, ManifestInspectionResult>();
   const inspectingItemIds = new Set<string>();
   const startingItemIds = new Set<string>();
   const selectedVariantByItemId = new Map<string, string>();
   const inlineErrorsByItemId = new Map<string, string>();
+  const itemById = new Map<string, MediaItem>();
+  const cardsByItemId = new Map<string, CardNodes>();
   let copiedItemId: string | null = null;
+  let activePreview: ActivePreviewState | null = null;
+  let startingPreviewItemId: string | null = null;
+  let previewRequestSeq = 0;
+
+  const previewPort = chromeApi.runtime.connect?.({ name: 'popup-preview' });
 
   root.replaceChildren();
 
@@ -216,98 +310,217 @@ export async function initPopup(
   shell.append(header, listEl);
   root.appendChild(shell);
 
-  function render(): void {
-    const sorted = sortMediaItems(items);
-    countBadge.textContent = String(sorted.length);
-    clearBtn.disabled = activeTabId === null || sorted.length === 0;
-    listEl.replaceChildren();
+  function sendStopPreview(previewId: string): Promise<void> {
+    return chromeApi.runtime
+      .sendMessage({
+        type: 'STOP_PREVIEW',
+        target: 'background',
+        previewId,
+      } satisfies RuntimeMessage)
+      .then(() => undefined)
+      .catch(() => undefined);
+  }
 
-    if (sorted.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'empty-state';
+  async function closeActivePreview(
+    options: { skipRender?: boolean } = {},
+  ): Promise<void> {
+    const current = activePreview;
+    if (!current) {
+      return;
+    }
+    activePreview = null;
+    current.player.destroy();
+    current.panelEl.remove();
+    if (!options.skipRender && !destroyed) {
+      render();
+    }
+    if (current.previewId) {
+      await sendStopPreview(current.previewId);
+    }
+  }
 
-      const emptyTitle = document.createElement('p');
-      emptyTitle.className = 'empty-title';
-      emptyTitle.textContent = 'No media detected on this page yet.';
+  function createEmptyState(): HTMLDivElement {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
 
-      const emptyHint = document.createElement('p');
-      emptyHint.className = 'empty-hint';
-      emptyHint.textContent =
-        'Play a video or reload the page to capture direct, HLS, or DASH streams.';
+    const emptyTitle = document.createElement('p');
+    emptyTitle.className = 'empty-title';
+    emptyTitle.textContent = 'No media detected on this page yet.';
 
-      empty.append(emptyTitle, emptyHint);
-      listEl.appendChild(empty);
+    const emptyHint = document.createElement('p');
+    emptyHint.className = 'empty-hint';
+    emptyHint.textContent =
+      'Play a video or reload the page to capture direct, HLS, or DASH streams.';
+
+    empty.append(emptyTitle, emptyHint);
+    return empty;
+  }
+
+  function createCardNodes(item: MediaItem): CardNodes {
+    const card = document.createElement('article');
+    card.className = 'media-card';
+    card.dataset.itemId = item.id;
+
+    const headerEl = document.createElement('div');
+    headerEl.className = 'media-card-header';
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'media-meta';
+
+    const cardTop = document.createElement('div');
+    cardTop.className = 'media-card-top';
+
+    const titleEl = document.createElement('div');
+    titleEl.className = 'media-title';
+
+    const badgesEl = document.createElement('div');
+    badgesEl.className = 'media-badges';
+
+    cardTop.append(titleEl, badgesEl);
+
+    const urlEl = document.createElement('div');
+    urlEl.className = 'media-url';
+
+    metaEl.append(cardTop, urlEl);
+    headerEl.append(metaEl);
+
+    const detailsEl = document.createElement('div');
+    detailsEl.className = 'media-card-details';
+    detailsEl.hidden = true;
+
+    const actionsEl = document.createElement('div');
+    actionsEl.className = 'media-actions';
+
+    card.append(headerEl, detailsEl, actionsEl);
+
+    return {
+      itemId: item.id,
+      card,
+      headerEl,
+      thumbErrored: false,
+      metaEl,
+      titleEl,
+      badgesEl,
+      urlEl,
+      detailsEl,
+      actionsEl,
+    };
+  }
+
+  function updateCardThumb(nodes: CardNodes, item: MediaItem): void {
+    if (isAudioItem(item)) {
+      if (nodes.thumbEl) {
+        nodes.thumbEl.remove();
+        nodes.thumbEl = undefined;
+        nodes.renderedThumbSrc = undefined;
+        nodes.thumbErrored = false;
+      }
       return;
     }
 
-    for (const item of sorted) {
-      const card = document.createElement('article');
-      card.className = 'media-card';
-      card.dataset.itemId = item.id;
+    if (!nodes.thumbEl) {
+      const thumbEl = document.createElement('div');
+      thumbEl.className = 'media-thumb';
+      nodes.thumbEl = thumbEl;
+      nodes.headerEl.insertBefore(thumbEl, nodes.metaEl);
+    }
 
-      const cardTop = document.createElement('div');
-      cardTop.className = 'media-card-top';
+    const nextThumbSrc = getSafeThumbnailUrl(
+      item.thumbnailDataUrl ??
+        tabPreview?.thumbnailDataUrl ??
+        item.posterUrl ??
+        tabPreview?.posterUrl,
+    );
 
-      const titleEl = document.createElement('div');
-      titleEl.className = 'media-title';
-      titleEl.textContent = extractDisplayTitle(item);
-      titleEl.title = extractDisplayTitle(item);
+    if (!nextThumbSrc) {
+      nodes.renderedThumbSrc = undefined;
+      nodes.thumbErrored = false;
+      if (
+        nodes.thumbEl.querySelector('img') ||
+        !nodes.thumbEl.querySelector('svg')
+      ) {
+        nodes.thumbEl.replaceChildren(createThumbPlaceholderSvg());
+      }
+      return;
+    }
 
-      const badgesEl = document.createElement('div');
-      badgesEl.className = 'media-badges';
+    if (nodes.renderedThumbSrc === nextThumbSrc) {
+      return;
+    }
 
-      const kindBadge = document.createElement('span');
-      kindBadge.className = `badge badge-${item.kind}`;
-      kindBadge.textContent = formatKindBadge(item);
-      badgesEl.appendChild(kindBadge);
+    nodes.renderedThumbSrc = nextThumbSrc;
+    nodes.thumbErrored = false;
 
-      if (isAudioItem(item)) {
-        const audioBadge = document.createElement('span');
-        audioBadge.className = 'badge badge-audio';
-        audioBadge.textContent = 'AUDIO';
-        badgesEl.appendChild(audioBadge);
+    const img = document.createElement('img');
+    img.className = 'media-thumb-img';
+    img.alt = '';
+    img.decoding = 'async';
+    img.addEventListener('error', () => {
+      if (nodes.renderedThumbSrc !== nextThumbSrc) {
+        return;
+      }
+      nodes.thumbErrored = true;
+      nodes.thumbEl?.replaceChildren(createThumbPlaceholderSvg());
+    });
+    img.src = nextThumbSrc;
+    nodes.thumbEl.replaceChildren(img);
+  }
+
+  function updateCardNodes(nodes: CardNodes, item: MediaItem): void {
+    updateCardThumb(nodes, item);
+
+    const displayTitle = extractDisplayTitle(item);
+    nodes.titleEl.textContent = displayTitle;
+    nodes.titleEl.title = displayTitle;
+
+    const badges: HTMLSpanElement[] = [];
+    const kindBadge = document.createElement('span');
+    kindBadge.className = `badge badge-${item.kind}`;
+    kindBadge.textContent = formatKindBadge(item);
+    badges.push(kindBadge);
+
+    if (isAudioItem(item)) {
+      const audioBadge = document.createElement('span');
+      audioBadge.className = 'badge badge-audio';
+      audioBadge.textContent = 'AUDIO';
+      badges.push(audioBadge);
+    }
+
+    const sizeText = formatBytes(item.sizeBytes);
+    if (sizeText) {
+      const sizeBadge = document.createElement('span');
+      sizeBadge.className = 'badge badge-size';
+      sizeBadge.textContent = sizeText;
+      badges.push(sizeBadge);
+    }
+    nodes.badgesEl.replaceChildren(...badges);
+
+    nodes.urlEl.textContent = extractUrlLabel(item.url);
+    nodes.urlEl.title = item.url;
+
+    const job = jobsByItemId.get(item.id);
+    const isJobActive = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
+    const inspection = inspectionsByItemId.get(item.id);
+    const isStream = item.kind === 'hls' || item.kind === 'dash';
+
+    const detailChildren: HTMLElement[] = [];
+
+    if (isStream && inspection && inspection.variants.length > 0) {
+      const variantKey = buildVariantKey(inspection);
+      let chosenId = selectedVariantByItemId.get(item.id);
+      if (!chosenId) {
+        chosenId =
+          inspection.variants.find((v) => v.supported)?.id ??
+          inspection.variants[0]?.id;
+        if (chosenId) {
+          selectedVariantByItemId.set(item.id, chosenId);
+        }
       }
 
-      const sizeText = formatBytes(item.sizeBytes);
-      if (sizeText) {
-        const sizeBadge = document.createElement('span');
-        sizeBadge.className = 'badge badge-size';
-        sizeBadge.textContent = sizeText;
-        badgesEl.appendChild(sizeBadge);
-      }
-
-      cardTop.append(titleEl, badgesEl);
-
-      const urlEl = document.createElement('div');
-      urlEl.className = 'media-url';
-      urlEl.textContent = extractUrlLabel(item.url);
-      urlEl.title = item.url;
-
-      card.append(cardTop, urlEl);
-
-      const job = jobsByItemId.get(item.id);
-      const isJobActive = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
-      const inspection = inspectionsByItemId.get(item.id);
-      const isStream = item.kind === 'hls' || item.kind === 'dash';
-
-      if (isStream && inspection && inspection.variants.length > 0) {
-        const variantRow = document.createElement('div');
-        variantRow.className = 'variant-row';
-
+      if (!nodes.variantSelect || nodes.variantKey !== variantKey) {
         const select = document.createElement('select');
         select.className = 'variant-select';
         select.setAttribute('aria-label', 'Stream quality');
-        select.disabled = isJobActive;
-
-        let chosenId = selectedVariantByItemId.get(item.id);
-        if (!chosenId) {
-          chosenId =
-            inspection.variants.find((v) => v.supported)?.id ??
-            inspection.variants[0]?.id;
-          if (chosenId) {
-            selectedVariantByItemId.set(item.id, chosenId);
-          }
-        }
 
         for (const variant of inspection.variants) {
           const option = document.createElement('option');
@@ -319,121 +532,258 @@ export async function initPopup(
           select.appendChild(option);
         }
 
-        if (chosenId) {
-          select.value = chosenId;
-        }
-
         select.addEventListener('change', () => {
           selectedVariantByItemId.set(item.id, select.value);
         });
 
-        variantRow.appendChild(select);
-        card.appendChild(variantRow);
+        nodes.variantSelect = select;
+        nodes.variantKey = variantKey;
       }
 
-      const warningMessage =
-        inlineErrorsByItemId.get(item.id) ??
-        (inspection ? getInspectionWarning(inspection) : undefined);
-
-      if (warningMessage) {
-        const warningEl = document.createElement('div');
-        warningEl.className = 'inline-warning';
-        warningEl.textContent = warningMessage;
-        card.appendChild(warningEl);
+      nodes.variantSelect.disabled = isJobActive;
+      if (chosenId) {
+        nodes.variantSelect.value = chosenId;
       }
 
-      if (job && isJobActive) {
-        const progressWrap = document.createElement('div');
-        progressWrap.className = 'progress-wrap';
+      const variantRow = document.createElement('div');
+      variantRow.className = 'variant-row';
+      variantRow.appendChild(nodes.variantSelect);
+      detailChildren.push(variantRow);
+    } else {
+      nodes.variantSelect = undefined;
+      nodes.variantKey = undefined;
+    }
 
-        const progressBar = document.createElement('div');
-        progressBar.className = 'progress-bar';
+    const warningMessage =
+      inlineErrorsByItemId.get(item.id) ??
+      (inspection ? getInspectionWarning(inspection) : undefined);
 
-        const progressFill = document.createElement('div');
-        progressFill.className = 'progress-fill';
-        const clampedPercent = Math.max(0, Math.min(100, job.percent));
-        progressFill.style.width = `${clampedPercent}%`;
-        progressBar.appendChild(progressFill);
+    if (warningMessage) {
+      const warningEl = document.createElement('div');
+      warningEl.className = 'inline-warning';
+      warningEl.textContent = warningMessage;
+      detailChildren.push(warningEl);
+    }
 
-        const progressLabel = document.createElement('div');
-        progressLabel.className = 'progress-label';
-        progressLabel.textContent = formatJobStatusText(job);
+    if (job && isJobActive) {
+      const progressWrap = document.createElement('div');
+      progressWrap.className = 'progress-wrap';
 
-        progressWrap.append(progressBar, progressLabel);
-        card.appendChild(progressWrap);
-      } else if (job?.status === 'completed') {
-        const statusNote = document.createElement('div');
-        statusNote.className = 'status-note status-completed';
-        statusNote.textContent = 'Download complete';
-        card.appendChild(statusNote);
-      } else if (job?.status === 'cancelled') {
-        const statusNote = document.createElement('div');
-        statusNote.className = 'status-note status-cancelled';
-        statusNote.textContent = 'Cancelled';
-        card.appendChild(statusNote);
-      }
+      const progressBar = document.createElement('div');
+      progressBar.className = 'progress-bar';
 
-      const actionsEl = document.createElement('div');
-      actionsEl.className = 'media-actions';
+      const progressFill = document.createElement('div');
+      progressFill.className = 'progress-fill';
+      const clampedPercent = Math.max(0, Math.min(100, job.percent));
+      progressFill.style.width = `${clampedPercent}%`;
+      progressBar.appendChild(progressFill);
 
-      if (isStream && !inspection && !isJobActive) {
-        const inspectBtn = document.createElement('button');
-        inspectBtn.type = 'button';
-        inspectBtn.className = 'btn btn-secondary';
-        inspectBtn.dataset.action = 'inspect';
-        inspectBtn.disabled = inspectingItemIds.has(item.id);
-        inspectBtn.textContent = inspectingItemIds.has(item.id)
-          ? 'Loading...'
-          : 'Load qualities';
-        inspectBtn.addEventListener('click', () => {
-          void handleInspect(item);
-        });
-        actionsEl.appendChild(inspectBtn);
-      }
+      const progressLabel = document.createElement('div');
+      progressLabel.className = 'progress-label';
+      progressLabel.textContent = formatJobStatusText(job);
 
-      if (isJobActive && job) {
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'btn btn-danger';
-        cancelBtn.dataset.action = 'cancel';
-        cancelBtn.textContent = 'Cancel';
-        cancelBtn.addEventListener('click', () => {
-          void handleCancel(job);
-        });
-        actionsEl.appendChild(cancelBtn);
-      } else {
-        const downloadBtn = document.createElement('button');
-        downloadBtn.type = 'button';
-        downloadBtn.className = 'btn btn-primary';
-        downloadBtn.dataset.action = 'download';
-        downloadBtn.disabled =
-          startingItemIds.has(item.id) ||
-          Boolean(inspection && isInspectionBlocked(inspection));
-        downloadBtn.textContent = 'Download';
-        downloadBtn.addEventListener('click', () => {
-          void handleDownload(item);
-        });
-        actionsEl.appendChild(downloadBtn);
-      }
+      progressWrap.append(progressBar, progressLabel);
+      detailChildren.push(progressWrap);
+    } else if (job?.status === 'completed') {
+      const statusNote = document.createElement('div');
+      statusNote.className = 'status-note status-completed';
+      statusNote.textContent = 'Download complete';
+      detailChildren.push(statusNote);
+    } else if (job?.status === 'cancelled') {
+      const statusNote = document.createElement('div');
+      statusNote.className = 'status-note status-cancelled';
+      statusNote.textContent = 'Cancelled';
+      detailChildren.push(statusNote);
+    }
 
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'btn btn-ghost';
-      copyBtn.dataset.action = 'copy';
-      copyBtn.textContent = copiedItemId === item.id ? 'Copied' : 'Copy URL';
-      copyBtn.addEventListener('click', () => {
-        void handleCopyUrl(item);
+    nodes.detailsEl.replaceChildren(...detailChildren);
+    nodes.detailsEl.hidden = detailChildren.length === 0;
+
+    const actions: HTMLButtonElement[] = [];
+
+    if (isStream && !inspection && !isJobActive) {
+      const inspectBtn = document.createElement('button');
+      inspectBtn.type = 'button';
+      inspectBtn.className = 'btn btn-secondary';
+      inspectBtn.dataset.action = 'inspect';
+      inspectBtn.disabled = inspectingItemIds.has(item.id);
+      inspectBtn.textContent = inspectingItemIds.has(item.id)
+        ? 'Loading...'
+        : 'Load qualities';
+      inspectBtn.addEventListener('click', () => {
+        const latest = itemById.get(item.id) ?? item;
+        void handleInspect(latest);
       });
-      actionsEl.appendChild(copyBtn);
+      actions.push(inspectBtn);
+    }
 
-      card.appendChild(actionsEl);
-      listEl.appendChild(card);
+    if (isJobActive && job) {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn btn-danger';
+      cancelBtn.dataset.action = 'cancel';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', () => {
+        const latestJob = jobsByItemId.get(item.id) ?? job;
+        void handleCancel(latestJob);
+      });
+      actions.push(cancelBtn);
+    } else {
+      const downloadBtn = document.createElement('button');
+      downloadBtn.type = 'button';
+      downloadBtn.className = 'btn btn-primary';
+      downloadBtn.dataset.action = 'download';
+      downloadBtn.disabled =
+        startingItemIds.has(item.id) ||
+        Boolean(inspection && isInspectionBlocked(inspection));
+      downloadBtn.textContent = 'Download';
+      downloadBtn.addEventListener('click', () => {
+        const latest = itemById.get(item.id) ?? item;
+        void handleDownload(latest);
+      });
+      actions.push(downloadBtn);
+    }
+
+    if (isPreviewableItem(item)) {
+      const isThisActive = activePreview?.itemId === item.id;
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = 'btn btn-secondary';
+      previewBtn.dataset.action = isThisActive ? 'close' : 'preview';
+      previewBtn.disabled = !isThisActive && startingPreviewItemId === item.id;
+      previewBtn.textContent = isThisActive
+        ? 'Close'
+        : startingPreviewItemId === item.id
+          ? 'Loading...'
+          : 'Preview';
+      previewBtn.addEventListener('click', () => {
+        if (activePreview?.itemId === item.id) {
+          previewRequestSeq += 1;
+          void closeActivePreview();
+          return;
+        }
+        const latest = itemById.get(item.id) ?? item;
+        void handleStartPreview(latest);
+      });
+      actions.push(previewBtn);
+    } else if (item.kind === 'dash') {
+      const focusBtn = document.createElement('button');
+      focusBtn.type = 'button';
+      focusBtn.className = 'btn btn-secondary';
+      focusBtn.dataset.action = 'focus';
+      focusBtn.textContent = 'Focus';
+      focusBtn.addEventListener('click', () => {
+        const latest = itemById.get(item.id) ?? item;
+        void handleFocusVideo(latest);
+      });
+      actions.push(focusBtn);
+    }
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-ghost';
+    copyBtn.dataset.action = 'copy';
+    copyBtn.textContent = copiedItemId === item.id ? 'Copied' : 'Copy URL';
+    copyBtn.addEventListener('click', () => {
+      const latest = itemById.get(item.id) ?? item;
+      void handleCopyUrl(latest);
+    });
+    actions.push(copyBtn);
+
+    nodes.actionsEl.replaceChildren(...actions);
+  }
+
+  function reconcileCardOrder(sorted: MediaItem[]): void {
+    const activeCard = activePreview
+      ? cardsByItemId.get(activePreview.itemId)?.card
+      : undefined;
+
+    if (activeCard && activeCard.parentElement === listEl) {
+      const activeIdx = sorted.findIndex((item) => item.id === activePreview?.itemId);
+      if (activeIdx >= 0) {
+        let nextRef: ChildNode = activeCard;
+        for (let i = activeIdx - 1; i >= 0; i -= 1) {
+          const card = cardsByItemId.get(sorted[i].id)!.card;
+          if (card.nextSibling !== nextRef) {
+            listEl.insertBefore(card, nextRef);
+          }
+          nextRef = card;
+        }
+
+        let prevRef: ChildNode = activeCard;
+        for (let i = activeIdx + 1; i < sorted.length; i += 1) {
+          const card = cardsByItemId.get(sorted[i].id)!.card;
+          if (prevRef.nextSibling !== card) {
+            listEl.insertBefore(card, prevRef.nextSibling);
+          }
+          prevRef = card;
+        }
+        return;
+      }
+    }
+
+    let prevRef: ChildNode | null = null;
+    for (const item of sorted) {
+      const card = cardsByItemId.get(item.id)!.card;
+      const expectedTarget: ChildNode | null = prevRef
+        ? prevRef.nextSibling
+        : listEl.firstChild;
+      if (card !== expectedTarget) {
+        listEl.insertBefore(card, expectedTarget);
+      }
+      prevRef = card;
     }
   }
 
+  function render(): void {
+    const sorted = sortMediaItems(items);
+    itemById.clear();
+    for (const item of sorted) {
+      itemById.set(item.id, item);
+    }
+
+    countBadge.textContent = String(sorted.length);
+    clearBtn.disabled = activeTabId === null || sorted.length === 0;
+
+    if (activePreview && !itemById.has(activePreview.itemId)) {
+      previewRequestSeq += 1;
+      void closeActivePreview({ skipRender: true });
+    }
+
+    if (sorted.length === 0) {
+      cardsByItemId.clear();
+      listEl.replaceChildren(createEmptyState());
+      return;
+    }
+
+    listEl.querySelector('.empty-state')?.remove();
+
+    for (const [id, nodes] of cardsByItemId.entries()) {
+      if (!itemById.has(id)) {
+        nodes.card.remove();
+        cardsByItemId.delete(id);
+      }
+    }
+
+    for (const item of sorted) {
+      let nodes = cardsByItemId.get(item.id);
+      if (!nodes) {
+        nodes = createCardNodes(item);
+        cardsByItemId.set(item.id, nodes);
+      }
+      updateCardNodes(nodes, item);
+    }
+
+    reconcileCardOrder(sorted);
+  }
+
   async function refreshTabState(): Promise<void> {
+    if (destroyed) {
+      return;
+    }
     if (activeTabId === null) {
       items = [];
+      tabPreview = undefined;
       jobsByItemId.clear();
       render();
       return;
@@ -447,7 +797,12 @@ export async function initPopup(
       } satisfies RuntimeMessage)
       .catch(() => undefined)) as TabStateResponse | undefined;
 
+    if (destroyed) {
+      return;
+    }
+
     items = Array.isArray(response?.items) ? response.items : [];
+    tabPreview = response?.preview;
     const activeIds = new Set(items.map((item) => item.id));
 
     for (const key of Array.from(inspectionsByItemId.keys())) {
@@ -469,7 +824,7 @@ export async function initPopup(
   }
 
   async function handleInspect(item: MediaItem): Promise<void> {
-    if (activeTabId === null) {
+    if (destroyed || activeTabId === null) {
       return;
     }
     inspectingItemIds.add(item.id);
@@ -483,6 +838,10 @@ export async function initPopup(
         tabId: activeTabId,
         itemId: item.id,
       } satisfies RuntimeMessage)) as ManifestInspectionResult | undefined;
+
+      if (destroyed) {
+        return;
+      }
 
       if (result) {
         if (
@@ -507,12 +866,14 @@ export async function initPopup(
       );
     } finally {
       inspectingItemIds.delete(item.id);
-      render();
+      if (!destroyed) {
+        render();
+      }
     }
   }
 
   async function handleDownload(item: MediaItem): Promise<void> {
-    if (activeTabId === null || startingItemIds.has(item.id)) {
+    if (destroyed || activeTabId === null || startingItemIds.has(item.id)) {
       return;
     }
     startingItemIds.add(item.id);
@@ -530,6 +891,10 @@ export async function initPopup(
       } satisfies RuntimeMessage)) as
         | { ok?: boolean; job?: ActiveDownloadJob; error?: string }
         | undefined;
+
+      if (destroyed) {
+        return;
+      }
 
       if (response?.ok === false) {
         inlineErrorsByItemId.set(
@@ -553,7 +918,207 @@ export async function initPopup(
       );
     } finally {
       startingItemIds.delete(item.id);
-      render();
+      if (!destroyed) {
+        render();
+      }
+    }
+  }
+
+  function getPreviewUrl(item: MediaItem): string {
+    if (item.kind === 'hls') {
+      const inspection = inspectionsByItemId.get(item.id);
+      const selectedId = selectedVariantByItemId.get(item.id);
+      if (inspection && selectedId) {
+        const selected = inspection.variants.find(
+          (variant) => variant.id === selectedId && variant.supported,
+        );
+        if (selected?.url) {
+          return selected.url;
+        }
+      }
+    }
+    return item.url;
+  }
+
+  async function handleStartPreview(item: MediaItem): Promise<void> {
+    if (
+      destroyed ||
+      activeTabId === null ||
+      startingPreviewItemId === item.id ||
+      !isPreviewableItem(item)
+    ) {
+      return;
+    }
+
+    const previewKind = item.kind === 'hls' ? 'hls' : 'direct';
+    const requestSeq = ++previewRequestSeq;
+
+    await closeActivePreview({ skipRender: true });
+    if (destroyed || requestSeq !== previewRequestSeq) {
+      return;
+    }
+
+    startingPreviewItemId = item.id;
+    inlineErrorsByItemId.delete(item.id);
+    render();
+
+    const previewUrl = getPreviewUrl(item);
+    let previewId: string | undefined;
+
+    try {
+      const response = (await chromeApi.runtime.sendMessage({
+        type: 'START_PREVIEW',
+        target: 'background',
+        tabId: activeTabId,
+        itemId: item.id,
+        extraUrls: [previewUrl],
+      } satisfies RuntimeMessage)) as
+        | { ok?: boolean; previewId?: string; ruleIds?: number[]; error?: string }
+        | undefined;
+
+      previewId =
+        typeof response?.previewId === 'string' ? response.previewId : undefined;
+
+      if (response?.ok === false) {
+        if (previewId) {
+          void sendStopPreview(previewId);
+        }
+        inlineErrorsByItemId.set(
+          item.id,
+          response.error ?? 'Failed to start preview.',
+        );
+        return;
+      }
+
+      if (
+        destroyed ||
+        requestSeq !== previewRequestSeq ||
+        !itemById.has(item.id)
+      ) {
+        if (previewId) {
+          void sendStopPreview(previewId);
+        }
+        return;
+      }
+
+      const cardNodes = cardsByItemId.get(item.id);
+      if (!cardNodes) {
+        if (previewId) {
+          void sendStopPreview(previewId);
+        }
+        return;
+      }
+
+      const panelEl = document.createElement('div');
+      panelEl.className = 'preview-panel';
+      cardNodes.card.insertBefore(panelEl, cardNodes.detailsEl);
+
+      let mountFailed = false;
+      let mounted = false;
+      const activePreviewId = previewId;
+
+      const player = mountVideoPreview({
+        container: panelEl,
+        url: previewUrl,
+        kind: previewKind,
+        HlsImpl: deps.HlsImpl,
+        ensureUrls: async (urls) => {
+          if (!activePreviewId || destroyed) {
+            return;
+          }
+          await chromeApi.runtime
+            .sendMessage({
+              type: 'ENSURE_PREVIEW_HEADER_RULES',
+              target: 'background',
+              previewId: activePreviewId,
+              urls,
+            } satisfies RuntimeMessage)
+            .catch(() => undefined);
+        },
+        onError: (message) => {
+          inlineErrorsByItemId.set(item.id, message);
+          if (!mounted) {
+            mountFailed = true;
+            return;
+          }
+          void closeActivePreview();
+        },
+      });
+      mounted = true;
+
+      if (mountFailed || destroyed || requestSeq !== previewRequestSeq) {
+        player.destroy();
+        panelEl.remove();
+        if (activePreviewId) {
+          void sendStopPreview(activePreviewId);
+        }
+        return;
+      }
+
+      activePreview = {
+        itemId: item.id,
+        previewId: activePreviewId,
+        panelEl,
+        player,
+      };
+    } catch (error) {
+      if (previewId) {
+        void sendStopPreview(previewId);
+      }
+      inlineErrorsByItemId.set(
+        item.id,
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      if (startingPreviewItemId === item.id) {
+        startingPreviewItemId = null;
+      }
+      if (!destroyed) {
+        render();
+      }
+    }
+  }
+
+  async function handleFocusVideo(item: MediaItem): Promise<void> {
+    if (destroyed || activeTabId === null) {
+      return;
+    }
+    inlineErrorsByItemId.delete(item.id);
+    try {
+      const response = (await chromeApi.runtime.sendMessage({
+        type: 'FOCUS_PAGE_VIDEO',
+        target: 'background',
+        tabId: activeTabId,
+        url: item.url,
+      } satisfies RuntimeMessage)) as
+        | { ok?: boolean; focused?: boolean; error?: string }
+        | undefined;
+
+      if (destroyed) {
+        return;
+      }
+
+      if (response?.ok === false) {
+        inlineErrorsByItemId.set(
+          item.id,
+          response.error ?? 'Could not focus video on the page.',
+        );
+        render();
+      } else if (response?.focused === false) {
+        inlineErrorsByItemId.set(
+          item.id,
+          'No matching video element found on the page.',
+        );
+        render();
+      }
+    } catch (error) {
+      inlineErrorsByItemId.set(
+        item.id,
+        error instanceof Error ? error.message : String(error),
+      );
+      if (!destroyed) {
+        render();
+      }
     }
   }
 
@@ -566,14 +1131,18 @@ export async function initPopup(
       } satisfies RuntimeMessage)
       .catch(() => undefined);
     jobsByItemId.set(job.itemId, { ...job, status: 'cancelled' });
-    render();
+    if (!destroyed) {
+      render();
+    }
   }
 
   async function handleCopyUrl(item: MediaItem): Promise<void> {
     try {
       await navigator.clipboard?.writeText(item.url);
       copiedItemId = item.id;
-      render();
+      if (!destroyed) {
+        render();
+      }
     } catch {
       // Clipboard write may fail if unavailable.
     }
@@ -583,6 +1152,8 @@ export async function initPopup(
     if (activeTabId === null) {
       return;
     }
+    previewRequestSeq += 1;
+    void closeActivePreview({ skipRender: true });
     void chromeApi.runtime
       .sendMessage({
         type: 'CLEAR_TAB_STATE',
@@ -590,7 +1161,11 @@ export async function initPopup(
         tabId: activeTabId,
       } satisfies RuntimeMessage)
       .then(() => {
+        if (destroyed) {
+          return;
+        }
         items = [];
+        tabPreview = undefined;
         jobsByItemId.clear();
         inspectionsByItemId.clear();
         selectedVariantByItemId.clear();
@@ -665,7 +1240,15 @@ export async function initPopup(
 
   return {
     destroy: () => {
+      destroyed = true;
+      previewRequestSeq += 1;
+      if (activePreview) {
+        activePreview.player.destroy();
+        activePreview.panelEl.remove();
+        activePreview = null;
+      }
       chromeApi.runtime.onMessage.removeListener?.(onRuntimeMessage);
+      previewPort?.disconnect?.();
     },
   };
 }
