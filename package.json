@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "hls.js": "^1.7.4",
     "m3u8-parser": "^7.2.1",
     "mp4box": "^2.6.0",
     "mpd-parser": "^1.4.1",

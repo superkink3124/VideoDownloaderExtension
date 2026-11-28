@@ -1,5 +1,16 @@
 export type MediaKind = 'direct' | 'hls' | 'dash';
 
+export interface VideoPreviewMedia {
+  thumbnailDataUrl?: string;
+  posterUrl?: string;
+}
+
+export interface PageMediaEntry {
+  url: string;
+  thumbnailDataUrl?: string;
+  posterUrl?: string;
+}
+
 export interface MediaItem {
   id: string;
   tabId: number;
@@ -13,6 +24,8 @@ export interface MediaItem {
   origin?: string;
   detectedAt: number;
   source: 'network' | 'dom';
+  thumbnailDataUrl?: string;
+  posterUrl?: string;
 }
 
 export interface StreamVariant {
@@ -68,14 +81,22 @@ export interface ActiveDownloadJob {
   error?: string;
 }
 
-export type MessageTarget = 'background' | 'offscreen' | 'popup';
+export type MessageTarget = 'background' | 'offscreen' | 'popup' | 'content';
 
 export type RuntimeMessage =
   | {
       type: 'PAGE_MEDIA_FOUND';
       target: 'background';
       urls: string[];
+      entries?: PageMediaEntry[];
+      pagePreview?: VideoPreviewMedia;
       title: string;
+    }
+  | {
+      type: 'PAGE_PREVIEW_UPDATED';
+      target: 'background';
+      pagePreview: VideoPreviewMedia;
+      entries?: PageMediaEntry[];
     }
   | {
       type: 'PAGE_TITLE_UPDATED';
@@ -109,6 +130,35 @@ export type RuntimeMessage =
       type: 'CANCEL_DOWNLOAD';
       target: 'background';
       jobId: string;
+    }
+  | {
+      type: 'START_PREVIEW';
+      target: 'background';
+      tabId: number;
+      itemId: string;
+      extraUrls?: string[];
+    }
+  | {
+      type: 'ENSURE_PREVIEW_HEADER_RULES';
+      target: 'background';
+      previewId: string;
+      urls: string[];
+    }
+  | {
+      type: 'STOP_PREVIEW';
+      target: 'background';
+      previewId: string;
+    }
+  | {
+      type: 'FOCUS_PAGE_VIDEO';
+      target: 'background';
+      tabId: number;
+      url?: string;
+    }
+  | {
+      type: 'CONTENT_FOCUS_VIDEO';
+      target: 'content';
+      url?: string;
     }
   | {
       type: 'DOWNLOAD_PROGRESS';
