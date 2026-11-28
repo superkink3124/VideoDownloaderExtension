@@ -23,8 +23,16 @@ declare module 'mpd-parser' {
 
 declare module 'mux.js' {
   export namespace mp4 {
+    export interface TransmuxerDataEvent {
+      type: 'video' | 'audio' | 'combined';
+      initSegment: Uint8Array;
+      data: Uint8Array;
+      [key: string]: unknown;
+    }
+
     export class Transmuxer {
       constructor(options?: Record<string, unknown>);
+      on(event: 'data', listener: (event: TransmuxerDataEvent) => void): void;
       on(event: string, listener: (...args: unknown[]) => void): void;
       off(event: string, listener: (...args: unknown[]) => void): void;
       push(data: Uint8Array): void;
@@ -32,17 +40,4 @@ declare module 'mux.js' {
       dispose(): void;
     }
   }
-}
-
-declare module 'mp4box' {
-  export interface MP4File {
-    onReady?: (info: unknown) => void;
-    onError?: (error: string) => void;
-    appendBuffer(buffer: ArrayBuffer & { fileStart: number }): number;
-    flush(): void;
-    getInfo?(): unknown;
-    [key: string]: unknown;
-  }
-
-  export function createFile(): MP4File;
 }
