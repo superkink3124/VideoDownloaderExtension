@@ -8,7 +8,7 @@ import type {
   RuntimeMessage,
 } from '../shared/types';
 import type { HeaderRuleManager } from './headerRules';
-import type { JobStateStore, TabStateStore } from './tabState';
+import type { JobStateStore, SessionStorageLike, TabStateStore } from './tabState';
 
 class KeyedMutex {
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -56,10 +56,20 @@ export interface DownloadCoordinatorDeps {
   tabState: TabStateStore;
   jobState: JobStateStore;
   headerRules: HeaderRuleManager;
+  storage?: SessionStorageLike;
   runtime?: RuntimeApiLike;
   offscreen?: OffscreenApiLike;
   downloads?: DownloadsApiLike;
   generateJobId?: () => string;
+}
+
+const ACTIVE_PREVIEW_RULES_STORAGE_KEY = 'active_preview_rules';
+
+interface PreviewRuleEntry {
+  itemUrls: string[];
+  referer?: string;
+  origin?: string;
+  ruleIds: number[];
 }
 
 const ACTIVE_STATUSES = new Set<DownloadJobStatus>([
@@ -68,6 +78,32 @@ const ACTIVE_STATUSES = new Set<DownloadJobStatus>([
   'remuxing',
   'saving',
 ]);
+
+function extractHttpDomain(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return undefined;
+    }
+    const hostname = parsed.hostname.trim().toLowerCase();
+    return hostname || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function uniqueNonEmptyStrings(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    const trimmed = val.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
 
 function extractRawUrlFilename(rawUrl: string): string {
   try {
@@ -96,6 +132,7 @@ export class DownloadCoordinator {
   private readonly tabState: TabStateStore;
   private readonly jobState: JobStateStore;
   private readonly headerRules: HeaderRuleManager;
+  private readonly storageOverride?: SessionStorageLike;
   private readonly runtimeOverride?: RuntimeApiLike;
   private readonly offscreenOverride?: OffscreenApiLike;
   private readonly downloadsOverride?: DownloadsApiLike;
@@ -119,10 +156,15 @@ export class DownloadCoordinator {
     this.tabState = deps.tabState;
     this.jobState = deps.jobState;
     this.headerRules = deps.headerRules;
+    this.storageOverride = deps.storage;
     this.runtimeOverride = deps.runtime;
     this.offscreenOverride = deps.offscreen;
     this.downloadsOverride = deps.downloads;
     this.generateJobId = deps.generateJobId ?? (() => crypto.randomUUID());
+  }
+
+  private get storage(): SessionStorageLike {
+    return this.storageOverride ?? chrome.storage.session;
   }
 
   private get runtime(): RuntimeApiLike {
@@ -837,6 +879,165 @@ export class DownloadCoordinator {
       });
 
       await this.closeOffscreenIfIdle();
+    });
+  }
+
+  private async readPreviewRulesMap(): Promise<Record<string, PreviewRuleEntry>> {
+    const stored = await this.storage.get(ACTIVE_PREVIEW_RULES_STORAGE_KEY);
+    const raw = stored[ACTIVE_PREVIEW_RULES_STORAGE_KEY];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return {};
+    }
+    return raw as Record<string, PreviewRuleEntry>;
+  }
+
+  private async writePreviewRulesMap(
+    map: Record<string, PreviewRuleEntry>,
+  ): Promise<void> {
+    if (Object.keys(map).length === 0) {
+      await this.storage.remove(ACTIVE_PREVIEW_RULES_STORAGE_KEY);
+      return;
+    }
+    await this.storage.set({ [ACTIVE_PREVIEW_RULES_STORAGE_KEY]: map });
+  }
+
+  async startPreview(
+    tabId: number,
+    itemId: string,
+    extraUrls?: string[],
+  ): Promise<{ previewId: string; ruleIds: number[] }> {
+    const previewId = `preview-${this.generateJobId()}`;
+    const item = await this.findMediaItem(tabId, itemId);
+    if (!item) {
+      return { previewId, ruleIds: [] };
+    }
+
+    const itemUrls = uniqueNonEmptyStrings([item.url, ...(extraUrls ?? [])]);
+    const hasHeaders = Boolean(item.referer?.trim() || item.origin?.trim());
+
+    return this.jobMutex.run('preview-rules', async () => {
+      const ruleIds = hasHeaders
+        ? await this.headerRules.acquireForUrls({
+            urls: itemUrls,
+            referer: item.referer,
+            origin: item.origin,
+          })
+        : [];
+
+      try {
+        const map = await this.readPreviewRulesMap();
+        map[previewId] = {
+          itemUrls,
+          ...(item.referer ? { referer: item.referer } : {}),
+          ...(item.origin ? { origin: item.origin } : {}),
+          ruleIds: [...ruleIds],
+        };
+        await this.writePreviewRulesMap(map);
+        return { previewId, ruleIds };
+      } catch (error) {
+        await this.headerRules.releaseRuleIds(ruleIds).catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  async ensurePreviewHeaderRules(
+    previewId: string,
+    urls: string[],
+  ): Promise<void> {
+    const candidateUrls = uniqueNonEmptyStrings(urls);
+    if (candidateUrls.length === 0) {
+      return;
+    }
+
+    await this.jobMutex.run('preview-rules', async () => {
+      const map = await this.readPreviewRulesMap();
+      const entry = map[previewId];
+      if (!entry || (!entry.referer?.trim() && !entry.origin?.trim())) {
+        return;
+      }
+
+      const coveredDomains = new Set<string>();
+      if (Array.isArray(entry.ruleIds) && entry.ruleIds.length > 0) {
+        for (const existingUrl of entry.itemUrls ?? []) {
+          const domain = extractHttpDomain(existingUrl);
+          if (domain) {
+            coveredDomains.add(domain);
+          }
+        }
+      }
+
+      const newUrls: string[] = [];
+      for (const candidateUrl of candidateUrls) {
+        const domain = extractHttpDomain(candidateUrl);
+        if (!domain || coveredDomains.has(domain)) {
+          continue;
+        }
+        coveredDomains.add(domain);
+        newUrls.push(candidateUrl);
+      }
+
+      if (newUrls.length === 0) {
+        return;
+      }
+
+      const newRuleIds = await this.headerRules.acquireForUrls({
+        urls: newUrls,
+        referer: entry.referer,
+        origin: entry.origin,
+      });
+      if (newRuleIds.length === 0) {
+        return;
+      }
+
+      try {
+        entry.itemUrls = uniqueNonEmptyStrings([
+          ...(entry.itemUrls ?? []),
+          ...newUrls,
+        ]);
+        entry.ruleIds = Array.from(
+          new Set([...(entry.ruleIds ?? []), ...newRuleIds]),
+        );
+        await this.writePreviewRulesMap(map);
+      } catch (error) {
+        await this.headerRules
+          .releaseRuleIds(newRuleIds)
+          .catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+
+  async stopPreview(previewId: string): Promise<void> {
+    await this.jobMutex.run('preview-rules', async () => {
+      const map = await this.readPreviewRulesMap();
+      const entry = map[previewId];
+      if (!entry) {
+        return;
+      }
+      delete map[previewId];
+      await this.writePreviewRulesMap(map);
+      await this.headerRules
+        .releaseRuleIds(Array.isArray(entry.ruleIds) ? entry.ruleIds : [])
+        .catch(() => undefined);
+    });
+  }
+
+  async stopAllPreviews(): Promise<void> {
+    await this.jobMutex.run('preview-rules', async () => {
+      const map = await this.readPreviewRulesMap();
+      const entries = Object.values(map);
+      if (entries.length === 0) {
+        return;
+      }
+      const allRuleIds: number[] = [];
+      for (const entry of entries) {
+        if (Array.isArray(entry.ruleIds)) {
+          allRuleIds.push(...entry.ruleIds);
+        }
+      }
+      await this.writePreviewRulesMap({});
+      await this.headerRules.releaseRuleIds(allRuleIds).catch(() => undefined);
     });
   }
 

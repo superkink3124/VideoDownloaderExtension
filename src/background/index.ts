@@ -2,7 +2,12 @@ import {
   classifyMediaCandidate,
   normalizeMediaUrl,
 } from '../shared/mediaClassifier';
-import type { MediaItem, RuntimeMessage } from '../shared/types';
+import type {
+  MediaItem,
+  PageMediaEntry,
+  RuntimeMessage,
+  VideoPreviewMedia,
+} from '../shared/types';
 import { DownloadCoordinator } from './downloader';
 import { HeaderRuleManager } from './headerRules';
 import { createSniffer } from './sniffer';
@@ -39,6 +44,29 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function buildPreviewByUrlMap(
+  entries?: PageMediaEntry[],
+): Map<string, VideoPreviewMedia> {
+  const map = new Map<string, VideoPreviewMedia>();
+  for (const entry of entries ?? []) {
+    if (!entry?.url) {
+      continue;
+    }
+    const normalized = normalizeMediaUrl(entry.url);
+    const existing = map.get(normalized);
+    const thumbnailDataUrl =
+      entry.thumbnailDataUrl || existing?.thumbnailDataUrl;
+    const posterUrl = entry.posterUrl || existing?.posterUrl;
+    if (thumbnailDataUrl || posterUrl) {
+      map.set(normalized, {
+        ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
+        ...(posterUrl ? { posterUrl } : {}),
+      });
+    }
+  }
+  return map;
+}
+
 function sendErrorResponse(
   sendResponse: (response?: unknown) => void,
   error: unknown,
@@ -46,7 +74,16 @@ function sendErrorResponse(
   sendResponse({ ok: false, error: toErrorMessage(error) });
 }
 
-export function setupBackground(chromeApi: typeof chrome = chrome) {
+export interface BackgroundRuntimeDeps {
+  tabs?: {
+    sendMessage?: (tabId: number, message: RuntimeMessage) => Promise<unknown>;
+  };
+}
+
+export function setupBackground(
+  chromeApi: typeof chrome = chrome,
+  deps?: BackgroundRuntimeDeps,
+) {
   const tabState = new TabStateStore({
     storage: chromeApi.storage.session,
     action: chromeApi.action,
@@ -96,9 +133,31 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
     tabState,
     jobState,
     headerRules,
+    storage: chromeApi.storage.session,
     runtime: chromeApi.runtime,
     offscreen: chromeApi.offscreen,
     downloads: chromeApi.downloads,
+  });
+
+  const sendTabMessage =
+    deps?.tabs?.sendMessage ??
+    (chromeApi.tabs?.sendMessage
+      ? (tabId: number, message: RuntimeMessage) =>
+          chromeApi.tabs.sendMessage(tabId, message)
+      : undefined);
+
+  const activePopupPreviewPorts = new Set<chrome.runtime.Port>();
+  chromeApi.runtime.onConnect?.addListener((port) => {
+    if (port?.name !== 'popup-preview') {
+      return;
+    }
+    activePopupPreviewPorts.add(port);
+    port.onDisconnect?.addListener(() => {
+      activePopupPreviewPorts.delete(port);
+      if (activePopupPreviewPorts.size === 0) {
+        void coordinator.stopAllPreviews().catch(() => undefined);
+      }
+    });
   });
 
   chromeApi.webRequest.onBeforeSendHeaders.addListener(
@@ -185,17 +244,26 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
             await tabState.updateTabTitle(tabId, msg.title);
           }
 
+          const previewByUrl = buildPreviewByUrlMap(msg.entries);
+          const candidateUrls = new Set<string>(msg.urls);
+          for (const entry of msg.entries ?? []) {
+            if (entry?.url) {
+              candidateUrls.add(entry.url);
+            }
+          }
+
           const referer = sender.tab?.url;
           const origin = sender.origin ?? extractOrigin(sender.tab?.url);
           const now = Date.now();
           const newItems: MediaItem[] = [];
 
-          for (const rawUrl of msg.urls) {
+          for (const rawUrl of candidateUrls) {
             const classified = classifyMediaCandidate({ url: rawUrl });
             if (!classified) {
               continue;
             }
             const normalizedUrl = normalizeMediaUrl(rawUrl);
+            const preview = previewByUrl.get(normalizedUrl);
             newItems.push({
               id: createDomMediaItemId(tabId, normalizedUrl),
               tabId,
@@ -209,11 +277,82 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
               origin,
               detectedAt: now,
               source: 'dom',
+              ...(preview?.thumbnailDataUrl
+                ? { thumbnailDataUrl: preview.thumbnailDataUrl }
+                : {}),
+              ...(preview?.posterUrl ? { posterUrl: preview.posterUrl } : {}),
             });
           }
 
+          let updated = false;
+          if (
+            msg.pagePreview &&
+            (msg.pagePreview.thumbnailDataUrl || msg.pagePreview.posterUrl)
+          ) {
+            await tabState.setTabPreview(tabId, msg.pagePreview);
+            updated = true;
+          }
           if (newItems.length > 0) {
             await tabState.addMediaItems(tabId, newItems);
+            updated = true;
+          }
+          if (updated) {
+            notifyPopupTabUpdated(tabId);
+          }
+          sendResponse({ ok: true });
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'PAGE_PREVIEW_UPDATED': {
+        const tabId = sender.tab?.id;
+        if (typeof tabId !== 'number' || tabId < 0) {
+          return false;
+        }
+        void (async () => {
+          if (sender.tab?.url) {
+            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+          }
+
+          let updated = false;
+          if (
+            msg.pagePreview &&
+            (msg.pagePreview.thumbnailDataUrl || msg.pagePreview.posterUrl)
+          ) {
+            await tabState.setTabPreview(tabId, msg.pagePreview);
+            updated = true;
+          }
+
+          const previewByUrl = buildPreviewByUrlMap(msg.entries);
+          if (previewByUrl.size > 0) {
+            const existingItems = await tabState.getTabItems(tabId);
+            const itemsToUpdate: MediaItem[] = [];
+            for (const existing of existingItems) {
+              const preview = previewByUrl.get(normalizeMediaUrl(existing.url));
+              if (!preview) {
+                continue;
+              }
+              const nextThumb =
+                preview.thumbnailDataUrl || existing.thumbnailDataUrl;
+              const nextPoster = preview.posterUrl || existing.posterUrl;
+              if (
+                nextThumb !== existing.thumbnailDataUrl ||
+                nextPoster !== existing.posterUrl
+              ) {
+                itemsToUpdate.push({
+                  ...existing,
+                  ...(nextThumb ? { thumbnailDataUrl: nextThumb } : {}),
+                  ...(nextPoster ? { posterUrl: nextPoster } : {}),
+                });
+              }
+            }
+            if (itemsToUpdate.length > 0) {
+              await tabState.addMediaItems(tabId, itemsToUpdate);
+              updated = true;
+            }
+          }
+
+          if (updated) {
             notifyPopupTabUpdated(tabId);
           }
           sendResponse({ ok: true });
@@ -241,9 +380,10 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           tabState.getTabItems(msg.tabId),
           coordinator.getTabJobs(msg.tabId),
           tabState.getTabTitle(msg.tabId),
+          tabState.getTabPreview(msg.tabId),
         ])
-          .then(([items, jobs, title]) => {
-            sendResponse({ items, jobs, title });
+          .then(([items, jobs, title, preview]) => {
+            sendResponse({ items, jobs, title, preview });
           })
           .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
@@ -288,6 +428,48 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           .cancelDownload(msg.jobId)
           .then(() => sendResponse({ ok: true }))
           .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'START_PREVIEW': {
+        void coordinator
+          .startPreview(msg.tabId, msg.itemId, msg.extraUrls)
+          .then((result) => sendResponse({ ok: true, ...result }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'ENSURE_PREVIEW_HEADER_RULES': {
+        void coordinator
+          .ensurePreviewHeaderRules(msg.previewId, msg.urls)
+          .then(() => sendResponse({ ok: true }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'STOP_PREVIEW': {
+        void coordinator
+          .stopPreview(msg.previewId)
+          .then(() => sendResponse({ ok: true }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
+        return true;
+      }
+
+      case 'FOCUS_PAGE_VIDEO': {
+        void (async () => {
+          if (!sendTabMessage) {
+            sendResponse({ ok: false, error: 'Tab messaging unavailable.' });
+            return;
+          }
+          const result = await sendTabMessage(msg.tabId, {
+            type: 'CONTENT_FOCUS_VIDEO',
+            target: 'content',
+            ...(msg.url !== undefined ? { url: msg.url } : {}),
+          });
+          sendResponse(
+            result && typeof result === 'object' ? result : { ok: true },
+          );
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
