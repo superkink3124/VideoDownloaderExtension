@@ -35,6 +35,17 @@ function extractOrigin(rawUrl?: string): string | undefined {
   }
 }
 
+function toErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function sendErrorResponse(
+  sendResponse: (response?: unknown) => void,
+  error: unknown,
+): void {
+  sendResponse({ ok: false, error: toErrorMessage(error) });
+}
+
 export function setupBackground(chromeApi: typeof chrome = chrome) {
   const tabState = new TabStateStore({
     storage: chromeApi.storage.session,
@@ -101,7 +112,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
 
   chromeApi.webRequest.onHeadersReceived.addListener(
     (details) => {
-      void sniffer.handleHeadersReceived(details);
+      void sniffer.handleHeadersReceived(details).catch(() => undefined);
       return undefined;
     },
     { urls: ['<all_urls>'] },
@@ -116,7 +127,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
   );
 
   chromeApi.tabs.onRemoved.addListener((tabId) => {
-    void tabState.clearTab(tabId);
+    void tabState.clearTab(tabId).catch(() => undefined);
   });
 
   chromeApi.tabs.onUpdated.addListener((tabId, changeInfo) => {
@@ -124,24 +135,27 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
       return;
     }
     if (changeInfo.title) {
-      void tabState.updateTabTitle(tabId, changeInfo.title);
+      void tabState.updateTabTitle(tabId, changeInfo.title).catch(() => undefined);
     }
     if (changeInfo.url) {
-      void tabState.handleTabUrlChange(tabId, changeInfo.url).then((changed) => {
-        if (changed) {
-          notifyPopupTabUpdated(tabId);
-        }
-      });
+      void tabState
+        .handleTabUrlChange(tabId, changeInfo.url)
+        .then((changed) => {
+          if (changed) {
+            notifyPopupTabUpdated(tabId);
+          }
+        })
+        .catch(() => undefined);
     }
   });
 
   chromeApi.tabs.onActivated.addListener((activeInfo) => {
-    void tabState.syncBadge(activeInfo.tabId);
+    void tabState.syncBadge(activeInfo.tabId).catch(() => undefined);
     seedTabBaseUrlFromTabsApi(activeInfo.tabId);
   });
 
   chromeApi.downloads.onChanged.addListener((delta) => {
-    void coordinator.handleDownloadChanged(delta);
+    void coordinator.handleDownloadChanged(delta).catch(() => undefined);
   });
 
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -203,7 +217,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
             notifyPopupTabUpdated(tabId);
           }
           sendResponse({ ok: true });
-        })();
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
@@ -218,7 +232,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           }
           await tabState.updateTabTitle(tabId, msg.title);
           sendResponse({ ok: true });
-        })();
+        })().catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
@@ -227,17 +241,22 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
           tabState.getTabItems(msg.tabId),
           coordinator.getTabJobs(msg.tabId),
           tabState.getTabTitle(msg.tabId),
-        ]).then(([items, jobs, title]) => {
-          sendResponse({ items, jobs, title });
-        });
+        ])
+          .then(([items, jobs, title]) => {
+            sendResponse({ items, jobs, title });
+          })
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
       case 'CLEAR_TAB_STATE': {
-        void tabState.clearTab(msg.tabId).then(() => {
-          notifyPopupTabUpdated(msg.tabId);
-          sendResponse({ ok: true });
-        });
+        void tabState
+          .clearTab(msg.tabId)
+          .then(() => {
+            notifyPopupTabUpdated(msg.tabId);
+            sendResponse({ ok: true });
+          })
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
@@ -250,7 +269,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
               isLive: false,
               isDrm: false,
               variants: [],
-              error: error instanceof Error ? error.message : String(error),
+              error: toErrorMessage(error),
             });
           });
         return true;
@@ -260,12 +279,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         void coordinator
           .startDownload(msg.tabId, msg.itemId, msg.variantId)
           .then((job) => sendResponse({ ok: true, job }))
-          .catch((error: unknown) => {
-            sendResponse({
-              ok: false,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
@@ -273,12 +287,7 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         void coordinator
           .cancelDownload(msg.jobId)
           .then(() => sendResponse({ ok: true }))
-          .catch((error: unknown) => {
-            sendResponse({
-              ok: false,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
@@ -286,19 +295,15 @@ export function setupBackground(chromeApi: typeof chrome = chrome) {
         void coordinator
           .ensureJobHeaderRules(msg.jobId, msg.urls)
           .then(() => sendResponse({ ok: true }))
-          .catch((error: unknown) => {
-            sendResponse({
-              ok: false,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 
       case 'OFFSCREEN_PROGRESS': {
         void coordinator
           .handleProgress(msg.progress)
-          .then(() => sendResponse({ ok: true }));
+          .then(() => sendResponse({ ok: true }))
+          .catch((error: unknown) => sendErrorResponse(sendResponse, error));
         return true;
       }
 

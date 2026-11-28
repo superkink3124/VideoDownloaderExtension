@@ -316,31 +316,33 @@ export class DownloadCoordinator {
     itemId: string,
     variantId?: string,
   ): Promise<ActiveDownloadJob> {
-    const item = await this.findMediaItem(tabId, itemId);
-    if (!item) {
-      throw new Error(`Media item not found: ${itemId}`);
-    }
+    return this.jobMutex.run(`start:${tabId}:${itemId}`, async () => {
+      const item = await this.findMediaItem(tabId, itemId);
+      if (!item) {
+        throw new Error(`Media item not found: ${itemId}`);
+      }
 
-    const existingJobs = await this.jobState.getTabJobs(tabId);
-    const activeExisting = existingJobs.find(
-      (job) => job.itemId === itemId && ACTIVE_STATUSES.has(job.status),
-    );
-    if (activeExisting) {
-      return activeExisting;
-    }
+      const existingJobs = await this.jobState.getTabJobs(tabId);
+      const activeExisting = existingJobs.find(
+        (job) => job.itemId === itemId && ACTIVE_STATUSES.has(job.status),
+      );
+      if (activeExisting) {
+        return activeExisting;
+      }
 
-    const tabTitle = item.title || (await this.tabState.getTabTitle(tabId));
-    const rawTitle = tabTitle || extractRawUrlFilename(item.url);
+      const tabTitle = item.title || (await this.tabState.getTabTitle(tabId));
+      const rawTitle = tabTitle || extractRawUrlFilename(item.url);
 
-    if (item.kind === 'direct') {
-      return this.startDirectDownload(tabId, item, rawTitle);
-    }
-    return this.startStreamDownload(
-      tabId,
-      { ...item, kind: item.kind },
-      rawTitle,
-      variantId,
-    );
+      if (item.kind === 'direct') {
+        return this.startDirectDownload(tabId, item, rawTitle);
+      }
+      return this.startStreamDownload(
+        tabId,
+        { ...item, kind: item.kind },
+        rawTitle,
+        variantId,
+      );
+    });
   }
 
   private async startDirectDownload(
@@ -477,29 +479,50 @@ export class DownloadCoordinator {
       }
 
       await this.ensureOffscreenDocument();
-      await this.runtime.sendMessage({
-        type: 'OFFSCREEN_START_DOWNLOAD',
-        target: 'offscreen',
-        jobId: job.jobId,
-        itemId: item.id,
-        tabId,
-        url: item.url,
-        kind: item.kind,
-        ...(variantId !== undefined ? { variantId } : {}),
-        title: rawTitle || 'video',
-        ...(item.referer ? { referer: item.referer } : {}),
-        ...(item.origin ? { origin: item.origin } : {}),
-      });
+
+      const startedJob = job;
+      const stillActive = await this.jobMutex.run(
+        `job:${startedJob.jobId}`,
+        async () => {
+          const current = await this.jobState.getJob(startedJob.jobId);
+          if (!current) {
+            return false;
+          }
+          await this.runtime.sendMessage({
+            type: 'OFFSCREEN_START_DOWNLOAD',
+            target: 'offscreen',
+            jobId: startedJob.jobId,
+            itemId: item.id,
+            tabId,
+            url: item.url,
+            kind: item.kind,
+            ...(variantId !== undefined ? { variantId } : {}),
+            title: rawTitle || 'video',
+            ...(item.referer ? { referer: item.referer } : {}),
+            ...(item.origin ? { origin: item.origin } : {}),
+          });
+          return true;
+        },
+      );
+
+      if (!stillActive) {
+        await this.headerRules
+          .releaseRuleIds(startedJob.ruleIds)
+          .catch(() => undefined);
+        this.cleanupJobMaps(startedJob.jobId);
+        await this.closeOffscreenIfIdle();
+        return { ...startedJob, status: 'cancelled' };
+      }
 
       this.broadcastProgress({
-        jobId: job.jobId,
+        jobId: startedJob.jobId,
         itemId: item.id,
         tabId,
         status: 'queued',
         percent: 0,
       });
 
-      return job;
+      return startedJob;
     } catch (error) {
       await this.headerRules.releaseRuleIds(ruleIds).catch(() => undefined);
       if (job) {

@@ -176,6 +176,7 @@ export async function initPopup(
   const jobsByItemId = new Map<string, ActiveDownloadJob>();
   const inspectionsByItemId = new Map<string, ManifestInspectionResult>();
   const inspectingItemIds = new Set<string>();
+  const startingItemIds = new Set<string>();
   const selectedVariantByItemId = new Map<string, string>();
   const inlineErrorsByItemId = new Map<string, string>();
   let copiedItemId: string | null = null;
@@ -405,9 +406,9 @@ export async function initPopup(
         downloadBtn.type = 'button';
         downloadBtn.className = 'btn btn-primary';
         downloadBtn.dataset.action = 'download';
-        downloadBtn.disabled = Boolean(
-          inspection && isInspectionBlocked(inspection),
-        );
+        downloadBtn.disabled =
+          startingItemIds.has(item.id) ||
+          Boolean(inspection && isInspectionBlocked(inspection));
         downloadBtn.textContent = 'Download';
         downloadBtn.addEventListener('click', () => {
           void handleDownload(item);
@@ -484,10 +485,19 @@ export async function initPopup(
       } satisfies RuntimeMessage)) as ManifestInspectionResult | undefined;
 
       if (result) {
-        inspectionsByItemId.set(item.id, result);
-        const firstSupported = result.variants.find((v) => v.supported);
-        if (firstSupported) {
-          selectedVariantByItemId.set(item.id, firstSupported.id);
+        if (
+          !result.isLive &&
+          !result.isDrm &&
+          result.error &&
+          result.variants.length === 0
+        ) {
+          inlineErrorsByItemId.set(item.id, result.error);
+        } else {
+          inspectionsByItemId.set(item.id, result);
+          const firstSupported = result.variants.find((v) => v.supported);
+          if (firstSupported) {
+            selectedVariantByItemId.set(item.id, firstSupported.id);
+          }
         }
       }
     } catch (error) {
@@ -502,10 +512,12 @@ export async function initPopup(
   }
 
   async function handleDownload(item: MediaItem): Promise<void> {
-    if (activeTabId === null) {
+    if (activeTabId === null || startingItemIds.has(item.id)) {
       return;
     }
+    startingItemIds.add(item.id);
     inlineErrorsByItemId.delete(item.id);
+    render();
     const variantId = selectedVariantByItemId.get(item.id);
 
     try {
@@ -525,15 +537,24 @@ export async function initPopup(
           response.error ?? 'Failed to start download.',
         );
       } else if (response?.job) {
-        jobsByItemId.set(item.id, response.job);
+        const existingJob = jobsByItemId.get(item.id);
+        if (
+          !existingJob ||
+          existingJob.jobId !== response.job.jobId ||
+          existingJob.status === 'queued'
+        ) {
+          jobsByItemId.set(item.id, response.job);
+        }
       }
     } catch (error) {
       inlineErrorsByItemId.set(
         item.id,
         error instanceof Error ? error.message : String(error),
       );
+    } finally {
+      startingItemIds.delete(item.id);
+      render();
     }
-    render();
   }
 
   async function handleCancel(job: ActiveDownloadJob): Promise<void> {

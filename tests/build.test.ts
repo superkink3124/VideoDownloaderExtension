@@ -84,8 +84,18 @@ describe('MV3 build output', () => {
 
   it('bundles content.js as a self-contained IIFE without static import or export statements', () => {
     const contentJs = readFileSync(resolve(distDir, 'content.js'), 'utf8');
-    expect(contentJs).not.toMatch(/(?:^|[\n;])\s*import\s+/);
-    expect(contentJs).not.toMatch(/(?:^|[\n;])\s*export\s+/);
+    const staticImportRe = /(?:^|[\n;])\s*import(?:\s|[{*'"])/;
+    const staticExportRe = /(?:^|[\n;])\s*export(?:\s|[{*'"])/;
+
+    expect(contentJs).not.toMatch(staticImportRe);
+    expect(contentJs).not.toMatch(staticExportRe);
+
+    // Ensure minified ESM import/export forms are also detected by the regexes
+    expect('import{a}from"b"').toMatch(staticImportRe);
+    expect('import*as a from"b"').toMatch(staticImportRe);
+    expect('import"b"').toMatch(staticImportRe);
+    expect('export{a}').toMatch(staticExportRe);
+    expect('export*from"b"').toMatch(staticExportRe);
   });
 
   it('contains no remote script tags, CDN links, or telemetry references in dist JS/HTML', () => {

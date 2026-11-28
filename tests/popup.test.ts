@@ -417,4 +417,132 @@ describe('popup UI', () => {
       expect(h.root.querySelectorAll('.media-card')).toHaveLength(0),
     );
   });
+
+  it('prevents duplicate START_DOWNLOAD on rapid double-click and preserves newer non-queued progress', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'hls-dbl',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Double Click Video',
+          url: 'https://cdn.example.com/dbl.m3u8',
+        }),
+      ],
+      jobs: [],
+    });
+
+    let resolveStart!: (res: { ok: boolean; job: ActiveDownloadJob }) => void;
+    const origSendMessage = h.sendMessage.getMockImplementation()!;
+    h.sendMessage.mockImplementation((message: RuntimeMessage) => {
+      if (message.type === 'START_DOWNLOAD') {
+        h.sentMessages.push(message);
+        return new Promise((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      return origSendMessage(message);
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const downloadBtn = h.root.querySelector<HTMLButtonElement>('button[data-action="download"]')!;
+    downloadBtn.click();
+
+    const rerenderedBtn = h.root.querySelector<HTMLButtonElement>('button[data-action="download"]')!;
+    expect(rerenderedBtn.disabled).toBe(true);
+    rerenderedBtn.click();
+
+    expect(h.sentMessages.filter((m) => m.type === 'START_DOWNLOAD')).toHaveLength(1);
+
+    // Simulate newer DOWNLOAD_PROGRESS arriving before START_DOWNLOAD resolves with queued
+    h.emitMessage({
+      type: 'DOWNLOAD_PROGRESS',
+      target: 'popup',
+      progress: {
+        jobId: 'job-hls-dbl',
+        itemId: 'hls-dbl',
+        tabId: 5,
+        status: 'downloading',
+        percent: 35,
+      },
+    });
+    expect(h.root.textContent).toContain('Downloading 35%');
+
+    resolveStart({
+      ok: true,
+      job: {
+        jobId: 'job-hls-dbl',
+        itemId: 'hls-dbl',
+        tabId: 5,
+        filename: 'Double Click Video.mp4',
+        ruleIds: [],
+        status: 'queued',
+        percent: 0,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(h.root.textContent).toContain('Downloading 35%');
+      expect(h.root.textContent).not.toContain('Queued (0%)');
+    });
+  });
+
+  it('keeps Load qualities and Download enabled after transient INSPECT_STREAM error so user can retry', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'hls-retry',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Flaky Stream',
+          url: 'https://cdn.example.com/flaky.m3u8',
+        }),
+      ],
+      jobs: [],
+    });
+    h.setInspectResult({
+      isLive: false,
+      isDrm: false,
+      variants: [],
+      error: 'Network timeout while loading manifest.',
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    h.root.querySelector<HTMLButtonElement>('button[data-action="inspect"]')!.click();
+
+    await vi.waitFor(() =>
+      expect(h.root.textContent).toContain('Network timeout while loading manifest.'),
+    );
+
+    const retryInspectBtn = h.root.querySelector<HTMLButtonElement>('button[data-action="inspect"]');
+    const downloadBtn = h.root.querySelector<HTMLButtonElement>('button[data-action="download"]');
+    expect(retryInspectBtn).not.toBeNull();
+    expect(retryInspectBtn!.disabled).toBe(false);
+    expect(downloadBtn).not.toBeNull();
+    expect(downloadBtn!.disabled).toBe(false);
+
+    // Retrying succeeds and replaces inline error with quality selector
+    h.setInspectResult({
+      isLive: false,
+      isDrm: false,
+      variants: [
+        {
+          id: 'v-720',
+          label: '720p',
+          height: 720,
+          container: 'ts',
+          url: 'https://cdn.example.com/720.m3u8',
+          supported: true,
+        },
+      ],
+    });
+    retryInspectBtn!.click();
+
+    await vi.waitFor(() =>
+      expect(h.root.querySelector('select.variant-select')).not.toBeNull(),
+    );
+    expect(h.root.textContent).not.toContain('Network timeout while loading manifest.');
+  });
 });

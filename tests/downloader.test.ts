@@ -828,6 +828,86 @@ describe('DownloadCoordinator', () => {
       },
     ]);
   });
+
+  it('serializes concurrent startDownload calls for the same (tabId, itemId) without duplicate downloads or DNR rules', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(20, [
+      makeItem({
+        id: 'direct-race',
+        tabId: 20,
+        url: 'https://cdn.example.com/race.mp4',
+        kind: 'direct',
+        extension: 'mp4',
+        referer: 'https://watch.example.com/',
+      }),
+    ]);
+
+    const origAcquire = h.headerRules.acquireForUrls.bind(h.headerRules);
+    let releaseAcquire!: () => void;
+    const acquireSpy = vi
+      .spyOn(h.headerRules, 'acquireForUrls')
+      .mockImplementationOnce(async (opts) => {
+        await new Promise<void>((resolve) => {
+          releaseAcquire = resolve;
+        });
+        return origAcquire(opts);
+      });
+
+    const p1 = h.coordinator.startDownload(20, 'direct-race');
+    const p2 = h.coordinator.startDownload(20, 'direct-race');
+
+    await vi.waitFor(() => expect(releaseAcquire).toBeTypeOf('function'));
+    releaseAcquire();
+
+    const [job1, job2] = await Promise.all([p1, p2]);
+    expect(job1.jobId).toBe(job2.jobId);
+    expect(acquireSpy).toHaveBeenCalledTimes(1);
+    expect(h.download).toHaveBeenCalledTimes(1);
+    expect(h.dnr.getActiveRules()).toHaveLength(1);
+  });
+
+  it('does not dispatch OFFSCREEN_START_DOWNLOAD when cancelDownload runs during ensureOffscreenDocument', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(21, [
+      makeItem({
+        id: 'hls-race-cancel',
+        tabId: 21,
+        url: 'https://cdn.example.com/race.m3u8',
+        kind: 'hls',
+        extension: 'm3u8',
+        referer: 'https://watch.example.com/',
+      }),
+    ]);
+
+    let releaseCreate!: () => void;
+    h.createDocument.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCreate = () => {
+            h.setOffscreenOpen(true);
+            resolve();
+          };
+        }),
+    );
+
+    const startPromise = h.coordinator.startDownload(21, 'hls-race-cancel');
+    await vi.waitFor(() => expect(releaseCreate).toBeTypeOf('function'));
+
+    const jobs = await h.coordinator.getTabJobs(21);
+    expect(jobs).toHaveLength(1);
+    const jobId = jobs[0].jobId;
+
+    const cancelPromise = h.coordinator.cancelDownload(jobId);
+    releaseCreate();
+
+    const [startedJob] = await Promise.all([startPromise, cancelPromise]);
+    expect(startedJob.status).toBe('cancelled');
+    expect(
+      h.sentMessages.some((m) => m.type === 'OFFSCREEN_START_DOWNLOAD'),
+    ).toBe(false);
+    expect(h.dnr.getActiveRules()).toHaveLength(0);
+    expect(await h.jobState.getJob(jobId)).toBeUndefined();
+  });
 });
 
 describe('background/index wiring', () => {
@@ -1185,5 +1265,178 @@ describe('background/index wiring', () => {
       await vi.waitFor(() => expect(checkRes).toHaveBeenCalled());
       expect((checkRes.mock.calls[0][0] as { items: MediaItem[] }).items).toEqual([]);
     });
+  });
+
+  it('calls sendResponse({ ok: false, error }) when storage/state operations fail in onMessage handlers and swallows top-level listener rejections', async () => {
+    const session = createSessionStorageMock();
+    session.get.mockRejectedValue(new Error('Storage failure'));
+    session.set.mockRejectedValue(new Error('Storage failure'));
+    session.remove.mockRejectedValue(new Error('Storage failure'));
+
+    const listeners: {
+      headersReceived?: (details: chrome.webRequest.OnHeadersReceivedDetails) => void;
+      tabRemoved?: (tabId: number) => void;
+      tabUpdated?: (
+        tabId: number,
+        changeInfo: { url?: string; title?: string },
+        tab: chrome.tabs.Tab,
+      ) => void;
+      tabActivated?: (activeInfo: { tabId: number }) => void;
+      downloadChanged?: (delta: chrome.downloads.DownloadDelta) => void;
+      message?: (
+        msg: unknown,
+        sender: chrome.runtime.MessageSender,
+        sendResponse: (res?: unknown) => void,
+      ) => boolean;
+    } = {};
+
+    const fakeChrome = {
+      storage: { session },
+      action: { setBadgeText: vi.fn(async () => undefined) },
+      declarativeNetRequest: createDnrMock(),
+      webRequest: {
+        onBeforeSendHeaders: { addListener: vi.fn() },
+        onHeadersReceived: {
+          addListener: vi.fn((fn) => {
+            listeners.headersReceived = fn;
+          }),
+        },
+        onErrorOccurred: { addListener: vi.fn() },
+      },
+      tabs: {
+        get: vi.fn(async () => ({ id: 30, url: 'https://watch.example.com/' })),
+        onRemoved: {
+          addListener: vi.fn((fn) => {
+            listeners.tabRemoved = fn;
+          }),
+        },
+        onUpdated: {
+          addListener: vi.fn((fn) => {
+            listeners.tabUpdated = fn;
+          }),
+        },
+        onActivated: {
+          addListener: vi.fn((fn) => {
+            listeners.tabActivated = fn;
+          }),
+        },
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        cancel: vi.fn(async () => undefined),
+        onChanged: {
+          addListener: vi.fn((fn) => {
+            listeners.downloadChanged = fn;
+          }),
+        },
+      },
+      offscreen: {
+        createDocument: vi.fn(async () => undefined),
+        closeDocument: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+      },
+      runtime: {
+        id: 'ext-fail-test',
+        getURL: (p: string) => `chrome-extension://ext-fail-test/${p}`,
+        getContexts: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => undefined),
+        onMessage: {
+          addListener: vi.fn((fn) => {
+            listeners.message = fn;
+          }),
+        },
+      },
+    };
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      setupBackground(fakeChrome as unknown as typeof chrome);
+
+      const cases: Array<{
+        msg: RuntimeMessage;
+        sender: chrome.runtime.MessageSender;
+      }> = [
+        {
+          msg: {
+            type: 'PAGE_MEDIA_FOUND',
+            target: 'background',
+            urls: ['https://cdn.example.com/a.mp4'],
+            title: 'Test',
+          },
+          sender: { tab: { id: 30, url: 'https://watch.example.com/' } as chrome.tabs.Tab },
+        },
+        {
+          msg: {
+            type: 'PAGE_TITLE_UPDATED',
+            target: 'background',
+            title: 'Updated Title',
+          },
+          sender: { tab: { id: 30, url: 'https://watch.example.com/' } as chrome.tabs.Tab },
+        },
+        {
+          msg: { type: 'GET_TAB_STATE', target: 'background', tabId: 30 },
+          sender: {},
+        },
+        {
+          msg: { type: 'CLEAR_TAB_STATE', target: 'background', tabId: 30 },
+          sender: {},
+        },
+        {
+          msg: {
+            type: 'OFFSCREEN_PROGRESS',
+            target: 'background',
+            progress: {
+              jobId: 'job-err',
+              itemId: 'item-err',
+              tabId: 30,
+              status: 'downloading',
+              percent: 10,
+            },
+          },
+          sender: {},
+        },
+      ];
+
+      for (const { msg, sender } of cases) {
+        const res = vi.fn();
+        const isAsync = listeners.message!(msg, sender, res);
+        expect(isAsync).toBe(true);
+        await vi.waitFor(() => expect(res).toHaveBeenCalledTimes(1));
+        expect(res).toHaveBeenCalledWith({ ok: false, error: 'Storage failure' });
+      }
+
+      // Exercise top-level event listeners under failing storage
+      listeners.headersReceived!({
+        requestId: 'req-fail',
+        url: 'https://cdn.example.com/v.mp4',
+        method: 'GET',
+        frameId: 0,
+        parentFrameId: -1,
+        tabId: 30,
+        type: 'media',
+        timeStamp: 1700000002000,
+        statusCode: 200,
+        statusLine: 'HTTP/1.1 200 OK',
+        responseHeaders: [{ name: 'Content-Type', value: 'video/mp4' }],
+      } as chrome.webRequest.OnHeadersReceivedDetails);
+      listeners.tabRemoved!(30);
+      listeners.tabUpdated!(
+        30,
+        { title: 'New Title', url: 'https://watch.example.com/next' },
+        { id: 30 } as chrome.tabs.Tab,
+      );
+      listeners.tabActivated!({ tabId: 30 });
+      listeners.downloadChanged!({ id: 999, state: { current: 'complete' } });
+
+      await new Promise((r) => setTimeout(r, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });
