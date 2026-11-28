@@ -29,6 +29,7 @@ interface ParsedFragment {
 interface PreparedTrack {
   ftyp?: Uint8Array;
   moov: Uint8Array;
+  trackId: number;
   timescale: number;
   fragments: ParsedFragment[];
 }
@@ -216,6 +217,21 @@ export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
   }
 
   return concatRawSegments([initSegment, ...mediaChunks]);
+}
+
+function readTkhdTrackId(trakPayload: Uint8Array): number {
+  const tkhd = parseBoxes(trakPayload).find((b) => b.type === 'tkhd');
+  if (!tkhd || tkhd.payload.byteLength < 20) return 1;
+  const view = new DataView(
+    tkhd.payload.buffer,
+    tkhd.payload.byteOffset,
+    tkhd.payload.byteLength,
+  );
+  const version = tkhd.payload[0];
+  const idOffset = version === 1 ? 20 : 12;
+  if (idOffset + 4 > tkhd.payload.byteLength) return 1;
+  const id = view.getUint32(idOffset, false);
+  return id > 0 ? id : 1;
 }
 
 function readMdhdTimescale(trakPayload: Uint8Array): number {
@@ -568,6 +584,7 @@ function prepareTrack(
   return {
     ftyp: extracted.ftyp,
     moov: extracted.moov,
+    trackId: readTkhdTrackId(trak.payload),
     timescale: readMdhdTimescale(trak.payload),
     fragments: extracted.fragments,
   };
@@ -753,7 +770,16 @@ function rewriteMoofForOutput(
           frag.moofOffsetInSegment + moofSize + frag.mdatHeaderSize
           ? frag.moofOffsetInSegment
           : 0;
-      const trunDataOffsetDelta = stripSegPrefixDelta + frag.gapBeforeMdat;
+      const afterPrefixOffset = firstTrunDataOffset - stripSegPrefixDelta;
+      const gapDelta =
+        firstTrunHasDataOffset &&
+        afterPrefixOffset >= moofSize + frag.gapBeforeMdat + frag.mdatHeaderSize
+          ? frag.gapBeforeMdat
+          : 0;
+      const trunDataOffsetDelta = stripSegPrefixDelta + gapDelta;
+      const effectiveFirstTrunDataOffset = firstTrunHasDataOffset
+        ? firstTrunDataOffset - trunDataOffsetDelta
+        : 0;
 
       const rebuiltTrafChildren = trafChildren.map((tChild) => {
         if (tChild.type === 'tfhd' && tChild.payload.byteLength >= 8) {
@@ -769,8 +795,9 @@ function rewriteMoofForOutput(
           if ((tfFlags & TFHD_FLAG_BASE_DATA_OFFSET) !== 0) {
             if (out.byteLength >= tChild.headerSize + 16) {
               const targetBase =
-                !firstTrunHasDataOffset || firstTrunDataOffset <= 0
-                  ? newMdatPayloadOffset - firstTrunDataOffset
+                !firstTrunHasDataOffset ||
+                effectiveFirstTrunDataOffset < moofSize + frag.mdatHeaderSize
+                  ? newMdatPayloadOffset - effectiveFirstTrunDataOffset
                   : newMoofOffset;
               writeUint64(view, tChild.headerSize + 8, targetBase);
             }
@@ -825,29 +852,27 @@ function buildDefaultFtyp(): Uint8Array {
   return makeBox('ftyp', [enc('isom'), minor, enc('isom'), enc('iso6'), enc('mp41')]);
 }
 
+function toOutputFragments(
+  track: PreparedTrack,
+  trackId: number,
+): OutputFragment[] {
+  return track.fragments.map((f) => ({
+    trackId,
+    timeSeconds: f.baseMediaDecodeTime / track.timescale,
+    moof: f.moof,
+    mdat: f.mdat,
+    moofOffsetInSegment: f.moofOffsetInSegment,
+    gapBeforeMdat: f.gapBeforeMdat,
+    mdatHeaderSize: f.mdatHeaderSize,
+  }));
+}
+
 function interleaveFragments(
   video: PreparedTrack,
   audio: PreparedTrack,
 ): OutputFragment[] {
-  const vList: OutputFragment[] = video.fragments.map((f) => ({
-    trackId: VIDEO_TRACK_ID,
-    timeSeconds: f.baseMediaDecodeTime / video.timescale,
-    moof: f.moof,
-    mdat: f.mdat,
-    moofOffsetInSegment: f.moofOffsetInSegment,
-    gapBeforeMdat: f.gapBeforeMdat,
-    mdatHeaderSize: f.mdatHeaderSize,
-  }));
-
-  const aList: OutputFragment[] = audio.fragments.map((f) => ({
-    trackId: AUDIO_TRACK_ID,
-    timeSeconds: f.baseMediaDecodeTime / audio.timescale,
-    moof: f.moof,
-    mdat: f.mdat,
-    moofOffsetInSegment: f.moofOffsetInSegment,
-    gapBeforeMdat: f.gapBeforeMdat,
-    mdatHeaderSize: f.mdatHeaderSize,
-  }));
+  const vList = toOutputFragments(video, VIDEO_TRACK_ID);
+  const aList = toOutputFragments(audio, AUDIO_TRACK_ID);
 
   const merged: OutputFragment[] = [];
   let vi = 0;
@@ -866,11 +891,30 @@ function interleaveFragments(
   return merged;
 }
 
+function serializeOutputFragments(
+  ftyp: Uint8Array,
+  moov: Uint8Array,
+  orderedFragments: OutputFragment[],
+): Uint8Array {
+  const outputParts: Uint8Array[] = [ftyp, moov];
+  let cursor = ftyp.byteLength + moov.byteLength;
+
+  for (let i = 0; i < orderedFragments.length; i++) {
+    const frag = orderedFragments[i];
+    const rewrittenMoof = rewriteMoofForOutput(frag, i + 1, cursor);
+    outputParts.push(rewrittenMoof, frag.mdat);
+    cursor += rewrittenMoof.byteLength + frag.mdat.byteLength;
+  }
+
+  return concatRawSegments(outputParts);
+}
+
 /**
  * Merges single-track or dual-track ISO-BMFF/fMP4 tracks into a single valid MP4.
- * When both video and audio are provided, assigns distinct track IDs (1 and 2),
- * updates mvhd.next_track_ID (>= 3), interleaves fragments chronologically,
- * and rewrites tfhd.track_id and mfhd.sequence_number.
+ * Validates moov/fragments for both single-track and dual-track inputs, normalizes
+ * moof/tfhd/trun offsets, and when both video and audio are provided, assigns
+ * distinct track IDs (1 and 2), updates mvhd.next_track_ID (>= 3), and
+ * interleaves fragments chronologically.
  */
 export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
   const videoSegs = input.videoSegments.filter((seg) => seg.byteLength > 0);
@@ -885,21 +929,23 @@ export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
   }
 
   if (hasVideo && !hasAudio) {
-    return concatRawSegments([
-      ...(input.videoInit && input.videoInit.byteLength > 0
-        ? [input.videoInit]
-        : []),
-      ...videoSegs,
-    ]);
+    const video = prepareTrack(input.videoInit, videoSegs, 'video');
+    const ftyp = video.ftyp ?? buildDefaultFtyp();
+    return serializeOutputFragments(
+      ftyp,
+      video.moov,
+      toOutputFragments(video, video.trackId),
+    );
   }
 
   if (!hasVideo && hasAudio) {
-    return concatRawSegments([
-      ...(input.audioInit && input.audioInit.byteLength > 0
-        ? [input.audioInit]
-        : []),
-      ...audioSegs,
-    ]);
+    const audio = prepareTrack(input.audioInit, audioSegs, 'audio');
+    const ftyp = audio.ftyp ?? buildDefaultFtyp();
+    return serializeOutputFragments(
+      ftyp,
+      audio.moov,
+      toOutputFragments(audio, audio.trackId),
+    );
   }
 
   const video = prepareTrack(input.videoInit, videoSegs, 'video');
@@ -909,15 +955,5 @@ export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
   const moov = buildCombinedMoov(video, audio);
   const orderedFragments = interleaveFragments(video, audio);
 
-  const outputParts: Uint8Array[] = [ftyp, moov];
-  let cursor = ftyp.byteLength + moov.byteLength;
-
-  for (let i = 0; i < orderedFragments.length; i++) {
-    const frag = orderedFragments[i];
-    const rewrittenMoof = rewriteMoofForOutput(frag, i + 1, cursor);
-    outputParts.push(rewrittenMoof, frag.mdat);
-    cursor += rewrittenMoof.byteLength + frag.mdat.byteLength;
-  }
-
-  return concatRawSegments(outputParts);
+  return serializeOutputFragments(ftyp, moov, orderedFragments);
 }

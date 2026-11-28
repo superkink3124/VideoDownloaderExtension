@@ -617,6 +617,7 @@ function makeFmp4MediaSegment(options: {
   samples: Array<{ data: Uint8Array; duration: number; isSync: boolean }>;
   useBaseDataOffset?: boolean;
   baseDataOffsetValue?: number;
+  trunDataOffsetOverride?: number;
   prependStyp?: boolean;
 }): Uint8Array {
   const mfhd = makeFullBox('mfhd', 0, 0, u32(options.sequenceNumber));
@@ -656,10 +657,11 @@ function makeFmp4MediaSegment(options: {
     ? makeBox('styp', asciiBytes('msdh'), u32(0), asciiBytes('msdh'), asciiBytes('msix'))
     : new Uint8Array(0);
 
-  const dataOffset =
+  const defaultDataOffset =
     useBdo && options.baseDataOffsetValue === 0 && options.prependStyp
       ? styp.byteLength + placeholderMoof.byteLength + 8
       : placeholderMoof.byteLength + 8;
+  const dataOffset = options.trunDataOffsetOverride ?? defaultDataOffset;
 
   const moof = makeBox('moof', mfhd, makeBox('traf', tfhd, tfdt, buildTrun(dataOffset)));
   const mdat = makeBox('mdat', ...options.samples.map((s) => s.data));
@@ -1100,6 +1102,130 @@ describe('remuxer', () => {
       expect(info.audioTracks).toHaveLength(1);
       expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample));
       expect(Array.from(parsed.getTrackSample(2, 0).data ?? [])).toEqual(Array.from(aSample));
+    });
+
+    it('normalizes single-track fMP4 (strips duplicate moov/ftyp, fixes base_data_offset, rejects missing moov)', () => {
+      const videoInit = makeFmp4InitSegment({
+        kind: 'video',
+        trackId: 1,
+        timescale: 90000,
+        width: 64,
+        height: 64,
+      });
+      const vSample0 = new Uint8Array([0x00, 0x00, 0x00, 0x03, 0x65, 0x10, 0x20]);
+      const vSample1 = new Uint8Array([0x00, 0x00, 0x00, 0x03, 0x41, 0x30, 0x40]);
+
+      // Self-initializing segments where each segment carries ftyp+moov and base_data_offset=0
+      const seg0Media = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: vSample0, duration: 3000, isSync: true }],
+        useBaseDataOffset: true,
+        baseDataOffsetValue: 0,
+      });
+      const seg1Media = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1, // duplicate sequence number across standalone segments
+        baseMediaDecodeTime: 3000,
+        samples: [{ data: vSample1, duration: 3000, isSync: false }],
+        useBaseDataOffset: true,
+        baseDataOffsetValue: 0,
+      });
+
+      const selfInitSeg0 = concatArrays(videoInit, seg0Media);
+      const selfInitSeg1 = concatArrays(videoInit, seg1Media);
+
+      const normalized = mergeFmp4TracksToMp4({
+        videoSegments: [selfInitSeg0, selfInitSeg1],
+        audioSegments: [],
+      });
+
+      const topBoxes = parseIsoBoxes(normalized);
+      expect(topBoxes.filter((b) => b.type === 'ftyp')).toHaveLength(1);
+      expect(topBoxes.filter((b) => b.type === 'moov')).toHaveLength(1);
+
+      const parsed = parseWithMp4Box(normalized);
+      expect(parsed.moov.traks).toHaveLength(1);
+      expect(parsed.getInfo().videoTracks[0].nb_samples).toBe(2);
+      expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample0));
+      expect(Array.from(parsed.getTrackSample(1, 1).data ?? [])).toEqual(Array.from(vSample1));
+
+      // Missing moov on headless single-track media segments throws a descriptive error
+      expect(() =>
+        mergeFmp4TracksToMp4({
+          videoSegments: [seg0Media],
+          audioSegments: [],
+        }),
+      ).toThrow(/moov/i);
+
+      expect(() =>
+        mergeFmp4TracksToMp4({
+          videoSegments: [],
+          audioSegments: [seg0Media],
+        }),
+      ).toThrow(/moov/i);
+    });
+
+    it('handles mdat-relative tfhd.base_data_offset with trun.data_offset = 8 in single and dual-track merges', () => {
+      const videoInit = makeFmp4InitSegment({
+        kind: 'video',
+        trackId: 1,
+        timescale: 90000,
+      });
+      const audioInit = makeFmp4InitSegment({
+        kind: 'audio',
+        trackId: 1,
+        timescale: 48000,
+      });
+
+      const vSample = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x65, 0xca, 0xfe, 0xba]);
+      const aSample = new Uint8Array([0x12, 0x34, 0x56, 0x78, 0x9a]);
+
+      // Encoder pointed base_data_offset to mdat box start and trun.data_offset to 8 (mdatHeaderSize)
+      const videoSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: vSample, duration: 3000, isSync: true }],
+        useBaseDataOffset: true,
+        baseDataOffsetValue: 5000,
+        trunDataOffsetOverride: 8,
+      });
+      const audioSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: aSample, duration: 1024, isSync: true }],
+        useBaseDataOffset: true,
+        baseDataOffsetValue: 8000,
+        trunDataOffsetOverride: 8,
+      });
+
+      const singleVideo = mergeFmp4TracksToMp4({
+        videoInit,
+        videoSegments: [videoSeg],
+        audioSegments: [],
+      });
+      const parsedSingle = parseWithMp4Box(singleVideo);
+      expect(Array.from(parsedSingle.getTrackSample(1, 0).data ?? [])).toEqual(
+        Array.from(vSample),
+      );
+
+      const dual = mergeFmp4TracksToMp4({
+        videoInit,
+        videoSegments: [videoSeg],
+        audioInit,
+        audioSegments: [audioSeg],
+      });
+      const parsedDual = parseWithMp4Box(dual);
+      expect(parsedDual.moov.traks.map((t) => t.tkhd.track_id)).toEqual([1, 2]);
+      expect(Array.from(parsedDual.getTrackSample(1, 0).data ?? [])).toEqual(
+        Array.from(vSample),
+      );
+      expect(Array.from(parsedDual.getTrackSample(2, 0).data ?? [])).toEqual(
+        Array.from(aSample),
+      );
     });
   });
 });
