@@ -814,7 +814,10 @@ export async function initPopup(
       }
     }
 
-    const sizeText = formatBytes(item.sizeBytes);
+    const sizeText =
+      item.kind === 'direct' && typeof item.sizeBytes === 'number' && item.sizeBytes > 0
+        ? formatBytes(item.sizeBytes)
+        : undefined;
     if (sizeText) {
       const sizeBadge = document.createElement('span');
       sizeBadge.className = 'badge badge-size';

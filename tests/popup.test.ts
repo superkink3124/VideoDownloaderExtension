@@ -1548,4 +1548,46 @@ describe('popup UI', () => {
       'No downloadable YouTube stream variants found.',
     );
   });
+
+  it('omits misleading manifest size badges on HLS and DASH items while keeping direct file sizes', async () => {
+    const hlsWithManifestSize = makeItem({
+      id: 'hls-size',
+      kind: 'hls',
+      extension: 'm3u8',
+      sizeBytes: 9932,
+      url: 'https://manifest.googlevideo.com/playlist/index.m3u8',
+      detectedAt: 2000,
+    });
+    const dashWithManifestSize = makeItem({
+      id: 'dash-size',
+      kind: 'dash',
+      extension: 'mpd',
+      sizeBytes: 4710,
+      url: 'https://cdn.example.com/manifest.mpd',
+      detectedAt: 1500,
+    });
+    const directWithSize = makeItem({
+      id: 'direct-size',
+      kind: 'direct',
+      extension: 'mp4',
+      sizeBytes: 31_457_280,
+      url: 'https://cdn.example.com/clip.mp4',
+      detectedAt: 1000,
+    });
+
+    const h = setupPopupHarness({
+      items: [hlsWithManifestSize, dashWithManifestSize, directWithSize],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const hlsCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="hls-size"]')!;
+    const dashCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dash-size"]')!;
+    const directCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="direct-size"]')!;
+
+    expect(hlsCard.querySelector('.badge-size')).toBeNull();
+    expect(dashCard.querySelector('.badge-size')).toBeNull();
+    expect(directCard.querySelector('.badge-size')?.textContent).toBe('30.0 MB');
+  });
 });

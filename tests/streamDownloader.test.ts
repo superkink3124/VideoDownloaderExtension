@@ -723,9 +723,10 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('My Cool Video.mp4');
-    expect(result.bytes.byteLength).toBeGreaterThan(0);
+    const assembled = concatArrays(...result.chunks);
+    expect(assembled.byteLength).toBeGreaterThan(0);
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(assembled);
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
 
@@ -790,7 +791,7 @@ describe('downloadAndAssembleStream', () => {
       expect.arrayContaining([videoListUrl, audioListUrl, vSegUrl, aSegUrl]),
     );
     expect(result.mimeType).toBe('video/mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
   });
@@ -861,7 +862,7 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('Encrypted Stream.mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
   });
 
@@ -917,7 +918,7 @@ describe('downloadAndAssembleStream', () => {
     const initCalls = fetchMock.mock.calls.filter(([req]) => req === initUrl);
     expect(initCalls).toHaveLength(1);
     expect(result.mimeType).toBe('video/mp4');
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
   });
 
@@ -1004,7 +1005,7 @@ describe('downloadAndAssembleStream', () => {
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('DASH Merge.mp4');
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
     expectMonotonicProgress(progressEvents);
@@ -1045,7 +1046,7 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/webm');
     expect(result.filename).toBe('WebM Lecture.webm');
-    expect(result.bytes).toEqual(concatArrays(initBytes, seg1Bytes, seg2Bytes));
+    expect(concatArrays(...result.chunks)).toEqual(concatArrays(initBytes, seg1Bytes, seg2Bytes));
   });
 
   it('rejects cleanly with AbortError when cancelled via AbortController', async () => {
@@ -1174,7 +1175,7 @@ describe('downloadAndAssembleStream', () => {
     expect(requestedRanges).toContain(`bytes=${seg1Start}-${seg1Start + seg1Len - 1}`);
     expect(requestedRanges).toHaveLength(4);
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().videoTracks[0].nb_samples).toBe(2);
     expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample0));
@@ -1260,7 +1261,7 @@ describe('downloadAndAssembleStream', () => {
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('YouTube Demo.mp4');
 
-    const parsed = parseWithMp4Box(result.bytes);
+    const parsed = parseWithMp4Box(concatArrays(...result.chunks));
     expect(parsed.getInfo().videoTracks).toHaveLength(1);
     expect(parsed.getInfo().audioTracks).toHaveLength(1);
     expect(Array.from(parsed.getTrackSample(1, 0).data ?? [])).toEqual(Array.from(vSample));
@@ -1299,7 +1300,7 @@ describe('downloadAndAssembleStream', () => {
 
     expect(result.mimeType).toBe('video/mp4');
     expect(result.filename).toBe('YouTube Muxed.mp4');
-    expect(result.bytes).toEqual(muxedBytes);
+    expect(concatArrays(...result.chunks)).toEqual(muxedBytes);
     expect(progressEvents.some((e) => e.status === 'downloading')).toBe(true);
   });
 });

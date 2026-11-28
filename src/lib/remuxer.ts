@@ -242,10 +242,10 @@ function extractSingleTrackInit(
 }
 
 /**
- * Remuxes MPEG-TS segments (H.264 video and/or ADTS AAC audio) into a single
- * ISO-BMFF MP4 container using mux.js without any remote calls or eval.
+ * Remuxes MPEG-TS segments (H.264 video and/or ADTS AAC audio) into an array
+ * of ISO-BMFF MP4 chunks using mux.js without allocating one giant contiguous buffer.
  */
-export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
+export function remuxTsSegmentsToMp4Chunks(segments: Uint8Array[]): Uint8Array[] {
   const nonEmpty = segments.filter((seg) => seg.byteLength > 0);
   if (nonEmpty.length === 0) {
     throw new Error('Cannot remux MPEG-TS segments: segments array is empty.');
@@ -309,7 +309,7 @@ export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
         'Failed to remux MPEG-TS segments: no valid media tracks or frames produced.',
       );
     }
-    return concatRawSegments([combinedInitSegment, ...combinedChunks]);
+    return [combinedInitSegment, ...combinedChunks];
   }
 
   if (hasCombined) {
@@ -355,7 +355,7 @@ export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
         'Failed to remux MPEG-TS segments: missing initialization segment for video or audio track.',
       );
     }
-    return mergeFmp4TracksToMp4({
+    return mergeFmp4TracksToMp4Chunks({
       videoInit: videoInitSegment,
       videoSegments: videoChunks,
       audioInit: audioInitSegment,
@@ -364,16 +364,24 @@ export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
   }
 
   if (hasVideo && videoInitSegment) {
-    return concatRawSegments([videoInitSegment, ...videoChunks]);
+    return [videoInitSegment, ...videoChunks];
   }
 
   if (hasAudio && audioInitSegment) {
-    return concatRawSegments([audioInitSegment, ...audioChunks]);
+    return [audioInitSegment, ...audioChunks];
   }
 
   throw new Error(
     'Failed to remux MPEG-TS segments: no valid media tracks or frames produced.',
   );
+}
+
+/**
+ * Remuxes MPEG-TS segments (H.264 video and/or ADTS AAC audio) into a single
+ * ISO-BMFF MP4 container using mux.js without any remote calls or eval.
+ */
+export function remuxTsSegmentsToMp4(segments: Uint8Array[]): Uint8Array {
+  return concatRawSegments(remuxTsSegmentsToMp4Chunks(segments));
 }
 
 function readTkhdTrackId(trakPayload: Uint8Array): number {
@@ -1048,11 +1056,11 @@ function interleaveFragments(
   return merged;
 }
 
-function serializeOutputFragments(
+function serializeOutputFragmentsChunks(
   ftyp: Uint8Array,
   moov: Uint8Array,
   orderedFragments: OutputFragment[],
-): Uint8Array {
+): Uint8Array[] {
   const outputParts: Uint8Array[] = [ftyp, moov];
   let cursor = ftyp.byteLength + moov.byteLength;
 
@@ -1061,19 +1069,18 @@ function serializeOutputFragments(
     const rewrittenMoof = rewriteMoofForOutput(frag, i + 1, cursor);
     outputParts.push(rewrittenMoof, frag.mdat);
     cursor += rewrittenMoof.byteLength + frag.mdat.byteLength;
+    // Allow GC to release intermediate moof bytes once serialized.
+    frag.moof = new Uint8Array(0);
   }
 
-  return concatRawSegments(outputParts);
+  return outputParts;
 }
 
 /**
- * Merges single-track or dual-track ISO-BMFF/fMP4 tracks into a single valid MP4.
- * Validates moov/fragments for both single-track and dual-track inputs, normalizes
- * moof/tfhd/trun offsets, and when both video and audio are provided, assigns
- * distinct track IDs (1 and 2), updates mvhd.next_track_ID (>= 3), and
- * interleaves fragments chronologically.
+ * Merges single-track or dual-track ISO-BMFF/fMP4 tracks into an array of MP4
+ * chunks without copying all fragments into one giant contiguous Uint8Array.
  */
-export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
+export function mergeFmp4TracksToMp4Chunks(input: MergeFmp4Input): Uint8Array[] {
   const videoSegs = input.videoSegments.filter((seg) => seg.byteLength > 0);
   const audioSegs = input.audioSegments.filter((seg) => seg.byteLength > 0);
   const hasVideo = videoSegs.length > 0;
@@ -1088,21 +1095,17 @@ export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
   if (hasVideo && !hasAudio) {
     const video = prepareTrack(input.videoInit, videoSegs, 'video');
     const ftyp = video.ftyp ?? buildDefaultFtyp();
-    return serializeOutputFragments(
-      ftyp,
-      video.moov,
-      toOutputFragments(video, video.trackId),
-    );
+    const ordered = toOutputFragments(video, video.trackId);
+    video.fragments.length = 0;
+    return serializeOutputFragmentsChunks(ftyp, video.moov, ordered);
   }
 
   if (!hasVideo && hasAudio) {
     const audio = prepareTrack(input.audioInit, audioSegs, 'audio');
     const ftyp = audio.ftyp ?? buildDefaultFtyp();
-    return serializeOutputFragments(
-      ftyp,
-      audio.moov,
-      toOutputFragments(audio, audio.trackId),
-    );
+    const ordered = toOutputFragments(audio, audio.trackId);
+    audio.fragments.length = 0;
+    return serializeOutputFragmentsChunks(ftyp, audio.moov, ordered);
   }
 
   const video = prepareTrack(input.videoInit, videoSegs, 'video');
@@ -1111,6 +1114,15 @@ export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
   const ftyp = video.ftyp ?? audio.ftyp ?? buildDefaultFtyp();
   const moov = buildCombinedMoov(video, audio);
   const orderedFragments = interleaveFragments(video, audio);
+  video.fragments.length = 0;
+  audio.fragments.length = 0;
 
-  return serializeOutputFragments(ftyp, moov, orderedFragments);
+  return serializeOutputFragmentsChunks(ftyp, moov, orderedFragments);
+}
+
+/**
+ * Merges single-track or dual-track ISO-BMFF/fMP4 tracks into a single valid MP4.
+ */
+export function mergeFmp4TracksToMp4(input: MergeFmp4Input): Uint8Array {
+  return concatRawSegments(mergeFmp4TracksToMp4Chunks(input));
 }

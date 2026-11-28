@@ -195,7 +195,7 @@ export function classifyMediaCandidate(input: MediaCandidateInput): MediaClassif
       kind: 'hls',
       extension: 'm3u8',
       mimeType,
-      totalSizeBytes,
+      totalSizeBytes: undefined,
     };
   }
 
@@ -204,7 +204,7 @@ export function classifyMediaCandidate(input: MediaCandidateInput): MediaClassif
       kind: 'dash',
       extension: 'mpd',
       mimeType,
-      totalSizeBytes,
+      totalSizeBytes: undefined,
     };
   }
 

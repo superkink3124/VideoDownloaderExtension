@@ -16,8 +16,8 @@ import {
 } from './hlsParser';
 import {
   concatRawSegments,
-  mergeFmp4TracksToMp4,
-  remuxTsSegmentsToMp4,
+  mergeFmp4TracksToMp4Chunks,
+  remuxTsSegmentsToMp4Chunks,
 } from './remuxer';
 
 export interface InspectStreamInput {
@@ -43,7 +43,7 @@ export interface DownloadAndAssembleStreamInput {
 }
 
 export interface AssembledStreamResult {
-  bytes: Uint8Array;
+  chunks: Uint8Array[];
   filename: string;
   mimeType: string;
 }
@@ -248,7 +248,7 @@ function toFmp4TrackFromHls(
     return buildHlsFmp4TrackInput(playlist, segments, initMap);
   }
   return {
-    segments: [remuxTsSegmentsToMp4(segments)],
+    segments: remuxTsSegmentsToMp4Chunks(segments),
   };
 }
 
@@ -408,22 +408,22 @@ async function downloadHlsStream(
   throwIfAborted(signal);
   progress.reportRemuxing('Remuxing HLS stream to MP4...');
 
-  let outputBytes: Uint8Array;
+  let outputChunks: Uint8Array[];
   if (!audioPlaylist) {
     if (videoPlaylist.container === 'fmp4') {
       const vTrack = buildHlsFmp4TrackInput(videoPlaylist, videoBytes, initCache);
-      outputBytes = mergeFmp4TracksToMp4({
+      outputChunks = mergeFmp4TracksToMp4Chunks({
         videoInit: vTrack.init,
         videoSegments: vTrack.segments,
         audioSegments: [],
       });
     } else {
-      outputBytes = remuxTsSegmentsToMp4(videoBytes);
+      outputChunks = remuxTsSegmentsToMp4Chunks(videoBytes);
     }
   } else {
     const vTrack = toFmp4TrackFromHls(videoPlaylist, videoBytes, initCache);
     const aTrack = toFmp4TrackFromHls(audioPlaylist, audioBytes, initCache);
-    outputBytes = mergeFmp4TracksToMp4({
+    outputChunks = mergeFmp4TracksToMp4Chunks({
       videoInit: vTrack.init,
       videoSegments: vTrack.segments,
       audioInit: aTrack.init,
@@ -431,8 +431,12 @@ async function downloadHlsStream(
     });
   }
 
+  videoBytes.length = 0;
+  audioBytes.length = 0;
+  initCache.clear();
+
   return {
-    bytes: outputBytes,
+    chunks: outputChunks,
     filename: sanitizeFilename(input.title, 'mp4'),
     mimeType: 'video/mp4',
   };
@@ -504,27 +508,30 @@ async function downloadDashStream(
 
   if (plan.container === 'webm') {
     progress.reportRemuxing('Assembling WebM stream...');
-    const bytes = concatRawSegments([
+    const chunks = [
       ...(videoInit ? [videoInit] : []),
       ...videoSegments,
-    ]);
+    ].filter((chunk) => chunk.byteLength > 0);
     return {
-      bytes,
+      chunks,
       filename: sanitizeFilename(input.title, 'webm'),
       mimeType: 'video/webm',
     };
   }
 
   progress.reportRemuxing('Merging DASH tracks to MP4...');
-  const bytes = mergeFmp4TracksToMp4({
+  const chunks = mergeFmp4TracksToMp4Chunks({
     videoInit,
     videoSegments,
     audioInit,
     audioSegments,
   });
+  videoSegments.length = 0;
+  audioSegments.length = 0;
+  initMap.clear();
 
   return {
-    bytes,
+    chunks,
     filename: sanitizeFilename(input.title, 'mp4'),
     mimeType: 'video/mp4',
   };
@@ -630,12 +637,14 @@ async function downloadYoutubeStream(
       throw new Error('Downloaded YouTube audio stream is empty.');
     }
     progress.reportRemuxing('Merging YouTube tracks to MP4...');
-    const bytes = mergeFmp4TracksToMp4({
+    const chunks = mergeFmp4TracksToMp4Chunks({
       videoSegments: [videoBytes],
       audioSegments: [audioBytes],
     });
+    videoBytes = undefined;
+    audioBytes = undefined;
     return {
-      bytes,
+      chunks,
       filename: sanitizeFilename(input.title, 'mp4'),
       mimeType: 'video/mp4',
     };
@@ -643,7 +652,7 @@ async function downloadYoutubeStream(
 
   const isWebm = variant.container === 'webm';
   return {
-    bytes: videoBytes,
+    chunks: [videoBytes],
     filename: sanitizeFilename(input.title, isWebm ? 'webm' : 'mp4'),
     mimeType: isWebm ? 'video/webm' : 'video/mp4',
   };

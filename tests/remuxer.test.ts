@@ -4,7 +4,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   concatRawSegments,
   mergeFmp4TracksToMp4,
+  mergeFmp4TracksToMp4Chunks,
   remuxTsSegmentsToMp4,
+  remuxTsSegmentsToMp4Chunks,
 } from '../src/lib/remuxer';
 
 // ---------------------------------------------------------------------------
@@ -1309,6 +1311,54 @@ describe('remuxer', () => {
       expect(Array.from(parsedDual.getTrackSample(2, 0).data ?? [])).toEqual(
         Array.from(aSample),
       );
+    });
+
+    it('emits unconcatenated chunk arrays from remuxTsSegmentsToMp4Chunks and mergeFmp4TracksToMp4Chunks matching full MP4 bytes', () => {
+      const videoInit = makeFmp4InitSegment({
+        kind: 'video',
+        trackId: 1,
+        timescale: 90000,
+      });
+      const audioInit = makeFmp4InitSegment({
+        kind: 'audio',
+        trackId: 1,
+        timescale: 48000,
+      });
+      const vSample = new Uint8Array([0x00, 0x00, 0x00, 0x04, 0x65, 0xaa, 0xbb, 0xcc]);
+      const aSample = new Uint8Array([0x12, 0x34, 0x56]);
+      const videoSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: vSample, duration: 3000, isSync: true }],
+      });
+      const audioSeg = makeFmp4MediaSegment({
+        trackId: 1,
+        sequenceNumber: 1,
+        baseMediaDecodeTime: 0,
+        samples: [{ data: aSample, duration: 1024, isSync: true }],
+      });
+
+      const chunks = mergeFmp4TracksToMp4Chunks({
+        videoInit,
+        videoSegments: [videoSeg],
+        audioInit,
+        audioSegments: [audioSeg],
+      });
+      expect(chunks.length).toBeGreaterThanOrEqual(4);
+      expect(concatRawSegments(chunks)).toEqual(
+        mergeFmp4TracksToMp4({
+          videoInit,
+          videoSegments: [videoSeg],
+          audioInit,
+          audioSegments: [audioSeg],
+        }),
+      );
+
+      const tsSeg = buildValidTsSegment({ startPts: 0, includeAudio: true });
+      const tsChunks = remuxTsSegmentsToMp4Chunks([tsSeg]);
+      expect(tsChunks.length).toBeGreaterThanOrEqual(2);
+      expect(concatRawSegments(tsChunks)).toEqual(remuxTsSegmentsToMp4([tsSeg]));
     });
   });
 });
