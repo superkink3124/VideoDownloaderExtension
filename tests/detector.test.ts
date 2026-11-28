@@ -7,7 +7,19 @@ import {
   focusPageVideo,
   startMediaDetector,
 } from '../src/content/detector';
+import { startYouTubeMainBridge } from '../src/content/youtubeMain';
 import type { RuntimeMessage } from '../src/shared/types';
+
+function setTestPageUrl(url: string): void {
+  const happyWin = window as unknown as {
+    happyDOM?: { setURL: (nextUrl: string) => void };
+  };
+  if (happyWin.happyDOM?.setURL) {
+    happyWin.happyDOM.setURL(url);
+    return;
+  }
+  window.history.pushState({}, '', url);
+}
 
 describe('content/detector', () => {
   let sendMessageMock: ReturnType<typeof vi.fn<(msg: RuntimeMessage) => Promise<unknown>>>;
@@ -492,5 +504,308 @@ describe('content/detector', () => {
 
     await vi.advanceTimersByTimeAsync(1500);
     expect(largeVideo.style.outline).toBe('');
+  });
+
+  it('captures finite positive video.duration onto VideoPreviewMedia and PageMediaEntry and updates on loadedmetadata/durationchange', async () => {
+    const video = document.createElement('video');
+    video.setAttribute('src', 'https://cdn.example.com/timed.mp4');
+    document.body.appendChild(video);
+
+    const detector = startMediaDetector({
+      doc: document,
+      debounceMs: 150,
+      sendMessage: sendMessageMock,
+    });
+
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+
+    Object.defineProperty(video, 'duration', { configurable: true, value: 283.5 });
+    expect(captureVideoThumbnail(video)).toEqual({ durationSeconds: 283.5 });
+
+    video.dispatchEvent(new Event('loadedmetadata', { bubbles: false }));
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(sendMessageMock).toHaveBeenLastCalledWith({
+      type: 'PAGE_PREVIEW_UPDATED',
+      target: 'background',
+      pagePreview: { durationSeconds: 283.5 },
+      entries: [
+        {
+          url: 'https://cdn.example.com/timed.mp4',
+          durationSeconds: 283.5,
+        },
+      ],
+    });
+
+    Object.defineProperty(video, 'duration', { configurable: true, value: 300 });
+    video.dispatchEvent(new Event('durationchange', { bubbles: false }));
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(sendMessageMock).toHaveBeenLastCalledWith({
+      type: 'PAGE_PREVIEW_UPDATED',
+      target: 'background',
+      pagePreview: { durationSeconds: 300 },
+      entries: [
+        {
+          url: 'https://cdn.example.com/timed.mp4',
+          durationSeconds: 300,
+        },
+      ],
+    });
+
+    // Ignores Infinity / NaN / <= 0 durations
+    Object.defineProperty(video, 'duration', { configurable: true, value: Number.POSITIVE_INFINITY });
+    expect(captureVideoThumbnail(video)).toEqual({});
+    Object.defineProperty(video, 'duration', { configurable: true, value: 0 });
+    expect(captureVideoThumbnail(video)).toEqual({});
+
+    detector.disconnect();
+  });
+
+  it('uses YouTube URL/video-id thumbnail before og:image, and falls back to overlay or meta/link thumbnails when poster is absent', () => {
+    // Generic site with og:image
+    document.head.innerHTML = `
+      <title>Generic Site</title>
+      <meta property="og:image" content="https://site.example.com/og-thumb.jpg" />
+      <meta name="twitter:image" content="https://site.example.com/tw-thumb.jpg" />
+    `;
+    document.body.innerHTML = `<video src="https://cdn.example.com/clip.mp4"></video>`;
+
+    expect(collectPageMediaSnapshot(document).pagePreview).toEqual({
+      posterUrl: 'https://site.example.com/og-thumb.jpg',
+    });
+
+    // .ytp-cued-thumbnail-overlay-image takes precedence over meta tags when not on watch/shorts URL
+    document.body.innerHTML = `
+      <div class="ytp-cued-thumbnail-overlay-image" style="background-image: url(&quot;https://i.ytimg.com/vi/overlay99/maxresdefault.jpg&quot;);"></div>
+      <video src="blob:https://example.com/mse"></video>
+    `;
+    expect(collectPageMediaSnapshot(document).pagePreview).toEqual({
+      posterUrl: 'https://i.ytimg.com/vi/overlay99/maxresdefault.jpg',
+    });
+
+    // YouTube watch URL overrides stale <meta og:image> and stale overlay image
+    const prevHref = window.location.href;
+    setTestPageUrl('https://www.youtube.com/watch?v=freshVideo1');
+    try {
+      expect(collectPageMediaSnapshot(document).pagePreview).toEqual({
+        posterUrl: 'https://i.ytimg.com/vi/freshVideo1/hqdefault.jpg',
+      });
+
+      setTestPageUrl('https://www.youtube.com/shorts/shortVid22');
+      expect(collectPageMediaSnapshot(document).pagePreview).toEqual({
+        posterUrl: 'https://i.ytimg.com/vi/shortVid22/hqdefault.jpg',
+      });
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+
+    // Fallback to link[itemprop="thumbnailUrl"] and link[rel="image_src"]
+    document.head.innerHTML = `
+      <title>Itemprop Page</title>
+      <link itemprop="thumbnailUrl" href="https://cdn.example.com/itemprop.jpg" />
+      <link rel="image_src" href="https://cdn.example.com/imagesrc.jpg" />
+    `;
+    document.body.innerHTML = `<video src="blob:https://example.com/mse"></video>`;
+    expect(collectPageMediaSnapshot(document).pagePreview).toEqual({
+      posterUrl: 'https://cdn.example.com/itemprop.jpg',
+    });
+  });
+
+  it('resets reported state across non-hash SPA navigations (yt-navigate-finish & popstate) while ignoring hash-only changes', async () => {
+    const prevHref = window.location.href;
+    setTestPageUrl('https://app.example.com/video/1');
+    try {
+      document.head.innerHTML = '<title>Video 1</title>';
+      document.body.innerHTML = `<video src="https://cdn.example.com/shared.mp4"></video>`;
+
+      const detector = startMediaDetector({
+        doc: document,
+        debounceMs: 100,
+        sendMessage: sendMessageMock,
+      });
+      expect(sendMessageMock).toHaveBeenCalledTimes(1);
+
+      // Hash-only URL change must NOT reset or re-emit shared.mp4
+      window.history.pushState({}, '', 'https://app.example.com/video/1#t=42');
+      window.dispatchEvent(new Event('popstate'));
+      await vi.advanceTimersByTimeAsync(120);
+      expect(sendMessageMock).toHaveBeenCalledTimes(1);
+
+      // Real SPA navigation resets reportedUrls/title/preview and re-emits even for the same video URL
+      window.history.pushState({}, '', 'https://app.example.com/video/2');
+      document.title = 'Video 2';
+      window.dispatchEvent(new Event('yt-navigate-finish'));
+      await vi.advanceTimersByTimeAsync(120);
+
+      expect(sendMessageMock).toHaveBeenCalledTimes(2);
+      expect(sendMessageMock).toHaveBeenLastCalledWith({
+        type: 'PAGE_MEDIA_FOUND',
+        target: 'background',
+        urls: ['https://cdn.example.com/shared.mp4'],
+        entries: [{ url: 'https://cdn.example.com/shared.mp4' }],
+        title: 'Video 2',
+      });
+
+      detector.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
+
+  it('listens to validated vde-yt-player window messages and emits PAGE_MEDIA_FOUND with youtubeData and pagePreview', async () => {
+    const prevHref = window.location.href;
+    setTestPageUrl('https://www.youtube.com/watch?v=ytVid123');
+    try {
+      document.head.innerHTML = '<title>YouTube Watch</title>';
+      document.body.innerHTML = `<video src="blob:https://www.youtube.com/mse"></video>`;
+
+      const detector = startMediaDetector({
+        doc: document,
+        debounceMs: 100,
+        sendMessage: sendMessageMock,
+      });
+
+      // Ignore spoofed messages from another source
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: null,
+          data: {
+            source: 'vde-yt-player',
+            payload: {
+              videoDetails: { videoId: 'ytVid123', title: 'Spoofed' },
+            },
+          },
+        }),
+      );
+      expect(
+        sendMessageMock.mock.calls.some((call) => call[0].type === 'PAGE_MEDIA_FOUND'),
+      ).toBe(false);
+
+      // Valid message from window emits PAGE_MEDIA_FOUND with parsed youtubeData and pagePreview
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window,
+          data: {
+            source: 'vde-yt-player',
+            payload: {
+              videoDetails: {
+                videoId: 'ytVid123',
+                title: 'Real YT Video',
+                lengthSeconds: '185',
+                thumbnail: {
+                  thumbnails: [
+                    { url: 'https://i.ytimg.com/vi/ytVid123/maxresdefault.jpg', width: 1280, height: 720 },
+                  ],
+                },
+              },
+              streamingData: {
+                formats: [
+                  {
+                    itag: 18,
+                    url: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+                    mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+                    width: 640,
+                    height: 360,
+                    qualityLabel: '360p',
+                  },
+                ],
+              },
+            },
+          },
+        }),
+      );
+
+      expect(sendMessageMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'PAGE_MEDIA_FOUND',
+          target: 'background',
+          title: 'Real YT Video',
+          pagePreview: {
+            posterUrl: 'https://i.ytimg.com/vi/ytVid123/maxresdefault.jpg',
+            durationSeconds: 185,
+          },
+          youtubeData: expect.objectContaining({
+            videoId: 'ytVid123',
+            title: 'Real YT Video',
+            durationSeconds: 185,
+            thumbnailUrl: 'https://i.ytimg.com/vi/ytVid123/maxresdefault.jpg',
+            cipheredOnly: false,
+          }),
+        }),
+      );
+
+      detector.disconnect();
+    } finally {
+      setTestPageUrl(prevHref);
+    }
+  });
+
+  it('youtubeMain bridge reads matching ytInitialPlayerResponse or movie_player.getPlayerResponse() across SPA navigation with retry', async () => {
+    const prevHref = window.location.href;
+    const postMessageSpy = vi.spyOn(window, 'postMessage').mockImplementation(() => undefined);
+    const mutableWin = window as unknown as { ytInitialPlayerResponse?: unknown };
+    const prevYtInitial = mutableWin.ytInitialPlayerResponse;
+
+    try {
+      setTestPageUrl('https://www.youtube.com/watch?v=initVid1');
+      mutableWin.ytInitialPlayerResponse = {
+        videoDetails: { videoId: 'initVid1', title: 'Initial YT' },
+        streamingData: { formats: [{ itag: 18, url: 'https://rr1.googlevideo.com/18' }] },
+      };
+
+      const bridge = startYouTubeMainBridge({
+        doc: document,
+        win: window,
+        retryDelaysMs: [100, 300],
+      });
+
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+      expect(postMessageSpy).toHaveBeenLastCalledWith(
+        {
+          source: 'vde-yt-player',
+          payload: expect.objectContaining({
+            videoDetails: expect.objectContaining({ videoId: 'initVid1', title: 'Initial YT' }),
+          }),
+        },
+        '*',
+      );
+
+      // Navigate SPA to second video: movie_player initially returns stale initVid1, then updates after retry
+      let currentPlayerId = 'initVid1';
+      const playerDiv = document.createElement('div');
+      playerDiv.id = 'movie_player';
+      (playerDiv as unknown as { getPlayerResponse: () => unknown }).getPlayerResponse = () => ({
+        videoDetails: { videoId: currentPlayerId, title: `Video ${currentPlayerId}` },
+        streamingData: { formats: [{ itag: 18, url: `https://rr1.googlevideo.com/${currentPlayerId}` }] },
+      });
+      document.body.appendChild(playerDiv);
+
+      window.history.pushState({}, '', 'https://www.youtube.com/watch?v=nextVid2');
+      window.dispatchEvent(new Event('yt-navigate-finish'));
+
+      // Must NOT post stale initVid1 (from movie_player or ytInitialPlayerResponse) for nextVid2
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+
+      // Update movie_player before retry timer fires
+      currentPlayerId = 'nextVid2';
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(postMessageSpy).toHaveBeenCalledTimes(2);
+      expect(postMessageSpy).toHaveBeenLastCalledWith(
+        {
+          source: 'vde-yt-player',
+          payload: expect.objectContaining({
+            videoDetails: expect.objectContaining({ videoId: 'nextVid2' }),
+          }),
+        },
+        '*',
+      );
+
+      bridge.disconnect();
+    } finally {
+      mutableWin.ytInitialPlayerResponse = prevYtInitial;
+      setTestPageUrl(prevHref);
+    }
   });
 });

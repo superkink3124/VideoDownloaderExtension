@@ -44,6 +44,19 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function hasPreviewData(preview?: VideoPreviewMedia): boolean {
+  if (!preview) {
+    return false;
+  }
+  return Boolean(
+    preview.thumbnailDataUrl ||
+      preview.posterUrl ||
+      (typeof preview.durationSeconds === 'number' &&
+        Number.isFinite(preview.durationSeconds) &&
+        preview.durationSeconds > 0),
+  );
+}
+
 function buildPreviewByUrlMap(
   entries?: PageMediaEntry[],
 ): Map<string, VideoPreviewMedia> {
@@ -57,10 +70,17 @@ function buildPreviewByUrlMap(
     const thumbnailDataUrl =
       entry.thumbnailDataUrl || existing?.thumbnailDataUrl;
     const posterUrl = entry.posterUrl || existing?.posterUrl;
-    if (thumbnailDataUrl || posterUrl) {
+    const durationSeconds =
+      typeof entry.durationSeconds === 'number' &&
+      Number.isFinite(entry.durationSeconds) &&
+      entry.durationSeconds > 0
+        ? entry.durationSeconds
+        : existing?.durationSeconds;
+    if (thumbnailDataUrl || posterUrl || durationSeconds !== undefined) {
       map.set(normalized, {
         ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
         ...(posterUrl ? { posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       });
     }
   }
@@ -237,11 +257,15 @@ export function setupBackground(
         }
 
         void (async () => {
+          let updated = false;
           if (sender.tab?.url) {
-            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+            if (await tabState.handleTabUrlChange(tabId, sender.tab.url)) {
+              updated = true;
+            }
           }
-          if (msg.title) {
-            await tabState.updateTabTitle(tabId, msg.title);
+          const effectiveTitle = msg.title || msg.youtubeData?.title || '';
+          if (effectiveTitle) {
+            await tabState.updateTabTitle(tabId, effectiveTitle);
           }
 
           const previewByUrl = buildPreviewByUrlMap(msg.entries);
@@ -272,7 +296,10 @@ export function setupBackground(
               mimeType: classified.mimeType,
               extension: classified.extension,
               sizeBytes: classified.totalSizeBytes,
-              title: msg.title || undefined,
+              ...(preview?.durationSeconds !== undefined
+                ? { durationSeconds: preview.durationSeconds }
+                : {}),
+              title: effectiveTitle || undefined,
               referer,
               origin,
               detectedAt: now,
@@ -284,12 +311,56 @@ export function setupBackground(
             });
           }
 
-          let updated = false;
-          if (
-            msg.pagePreview &&
-            (msg.pagePreview.thumbnailDataUrl || msg.pagePreview.posterUrl)
-          ) {
-            await tabState.setTabPreview(tabId, msg.pagePreview);
+          const yt = msg.youtubeData;
+          const ytVideoId = yt?.videoId?.trim();
+          if (yt && ytVideoId) {
+            const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(ytVideoId)}`;
+            const ytThumb = yt.thumbnailUrl?.trim();
+            const isDataThumb = Boolean(ytThumb && /^data:image\//i.test(ytThumb));
+            const isHttpThumb = Boolean(ytThumb && /^https?:\/\//i.test(ytThumb));
+            const ytDuration =
+              typeof yt.durationSeconds === 'number' &&
+              Number.isFinite(yt.durationSeconds) &&
+              yt.durationSeconds > 0
+                ? yt.durationSeconds
+                : undefined;
+
+            newItems.push({
+              id: `yt:${ytVideoId}`,
+              tabId,
+              url: watchUrl,
+              kind: 'youtube',
+              extension: 'mp4',
+              ...(ytDuration !== undefined ? { durationSeconds: ytDuration } : {}),
+              title: yt.title || effectiveTitle || undefined,
+              referer,
+              origin,
+              detectedAt: now,
+              source: 'dom',
+              ...(isDataThumb ? { thumbnailDataUrl: ytThumb } : {}),
+              ...(isHttpThumb ? { posterUrl: ytThumb } : {}),
+              youtubeVariants: yt.variants,
+              cipheredOnly: yt.cipheredOnly,
+            });
+          }
+
+          const previewToSave: VideoPreviewMedia | undefined = hasPreviewData(
+            msg.pagePreview,
+          )
+            ? msg.pagePreview
+            : yt && (yt.thumbnailUrl || yt.durationSeconds !== undefined)
+              ? {
+                  ...(yt.thumbnailUrl && /^https?:\/\//i.test(yt.thumbnailUrl)
+                    ? { posterUrl: yt.thumbnailUrl }
+                    : {}),
+                  ...(yt.durationSeconds !== undefined
+                    ? { durationSeconds: yt.durationSeconds }
+                    : {}),
+                }
+              : undefined;
+
+          if (hasPreviewData(previewToSave)) {
+            await tabState.setTabPreview(tabId, previewToSave!);
             updated = true;
           }
           if (newItems.length > 0) {
@@ -310,15 +381,14 @@ export function setupBackground(
           return false;
         }
         void (async () => {
+          let updated = false;
           if (sender.tab?.url) {
-            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+            if (await tabState.handleTabUrlChange(tabId, sender.tab.url)) {
+              updated = true;
+            }
           }
 
-          let updated = false;
-          if (
-            msg.pagePreview &&
-            (msg.pagePreview.thumbnailDataUrl || msg.pagePreview.posterUrl)
-          ) {
+          if (hasPreviewData(msg.pagePreview)) {
             await tabState.setTabPreview(tabId, msg.pagePreview);
             updated = true;
           }
@@ -335,14 +405,20 @@ export function setupBackground(
               const nextThumb =
                 preview.thumbnailDataUrl || existing.thumbnailDataUrl;
               const nextPoster = preview.posterUrl || existing.posterUrl;
+              const nextDuration =
+                preview.durationSeconds !== undefined
+                  ? preview.durationSeconds
+                  : existing.durationSeconds;
               if (
                 nextThumb !== existing.thumbnailDataUrl ||
-                nextPoster !== existing.posterUrl
+                nextPoster !== existing.posterUrl ||
+                nextDuration !== existing.durationSeconds
               ) {
                 itemsToUpdate.push({
                   ...existing,
                   ...(nextThumb ? { thumbnailDataUrl: nextThumb } : {}),
                   ...(nextPoster ? { posterUrl: nextPoster } : {}),
+                  ...(nextDuration !== undefined ? { durationSeconds: nextDuration } : {}),
                 });
               }
             }
@@ -367,7 +443,7 @@ export function setupBackground(
         }
         void (async () => {
           if (sender.tab?.url) {
-            await tabState.setTabBaseUrlIfMissing(tabId, sender.tab.url);
+            await tabState.handleTabUrlChange(tabId, sender.tab.url);
           }
           await tabState.updateTabTitle(tabId, msg.title);
           sendResponse({ ok: true });

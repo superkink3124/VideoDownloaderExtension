@@ -65,6 +65,7 @@ function createDnrMock() {
 
 function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
   return {
+    ...overrides,
     id: overrides.id ?? 'item-1',
     tabId: overrides.tabId ?? 10,
     url: overrides.url ?? 'https://cdn.example.com/video.mp4',
@@ -72,11 +73,6 @@ function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
     extension: overrides.extension ?? 'mp4',
     detectedAt: overrides.detectedAt ?? 1000,
     source: overrides.source ?? 'network',
-    mimeType: overrides.mimeType,
-    sizeBytes: overrides.sizeBytes,
-    title: overrides.title,
-    referer: overrides.referer,
-    origin: overrides.origin,
   };
 }
 
@@ -1417,6 +1413,110 @@ describe('DownloadCoordinator', () => {
       h?.coordinator.dispose();
     }
   });
+
+  it('inspects youtube items without network fetch and handles both muxed direct and paired adaptive offscreen YouTube downloads', async () => {
+    const h = makeHarness();
+    await h.tabState.addMediaItems(60, [
+      makeItem({
+        id: 'yt:vid1',
+        tabId: 60,
+        url: 'https://www.youtube.com/watch?v=vid1',
+        kind: 'youtube',
+        extension: 'mp4',
+        title: 'YT Demo',
+        durationSeconds: 245,
+        referer: 'https://www.youtube.com/',
+        origin: 'https://www.youtube.com',
+        cipheredOnly: false,
+        youtubeVariants: [
+          {
+            id: 'yt-adaptive-137',
+            label: '1080p MP4',
+            height: 1080,
+            container: 'fmp4',
+            url: 'https://rr1.googlevideo.com/v1080',
+            audioUrl: 'https://rr1.googlevideo.com/a140',
+            hasAudio: true,
+            supported: true,
+          },
+          {
+            id: 'yt-muxed-18',
+            label: '360p MP4',
+            height: 360,
+            container: 'fmp4',
+            url: 'https://rr1.googlevideo.com/v360',
+            hasAudio: true,
+            supported: true,
+          },
+        ],
+      }),
+      makeItem({
+        id: 'yt:ciphered',
+        tabId: 60,
+        url: 'https://www.youtube.com/watch?v=ciphered',
+        kind: 'youtube',
+        extension: 'mp4',
+        title: 'YT Ciphered',
+        cipheredOnly: true,
+        youtubeVariants: [],
+      }),
+    ]);
+
+    const inspectValid = await h.coordinator.inspectStream(60, 'yt:vid1');
+    expect(inspectValid).toEqual({
+      isLive: false,
+      isDrm: false,
+      durationSeconds: 245,
+      variants: expect.arrayContaining([
+        expect.objectContaining({ id: 'yt-adaptive-137' }),
+        expect.objectContaining({ id: 'yt-muxed-18' }),
+      ]),
+    });
+    expect(h.createDocument).not.toHaveBeenCalled();
+
+    const inspectCiphered = await h.coordinator.inspectStream(60, 'yt:ciphered');
+    expect(inspectCiphered).toEqual({
+      isLive: false,
+      isDrm: false,
+      variants: [],
+      error:
+        'YouTube encrypted this stream (signatureCipher); pure-browser download without yt-dlp is unavailable for this video.',
+    });
+
+    // Muxed variant downloads directly via chrome.downloads.download
+    const muxedJob = await h.coordinator.startDownload(60, 'yt:vid1', 'yt-muxed-18');
+    expect(h.download).toHaveBeenCalledWith({
+      url: 'https://rr1.googlevideo.com/v360',
+      filename: 'YT Demo.mp4',
+    });
+    expect(h.createDocument).not.toHaveBeenCalled();
+    await h.coordinator.handleDownloadChanged({
+      id: muxedJob.downloadId!,
+      state: { current: 'complete' },
+    });
+
+    // Paired adaptive variant dispatches OFFSCREEN_START_DOWNLOAD with kind: 'youtube' and variants
+    const pairedJob = await h.coordinator.startDownload(60, 'yt:vid1', 'yt-adaptive-137');
+    expect(pairedJob.status).toBe('queued');
+    expect(h.createDocument).toHaveBeenCalledTimes(1);
+    expect(h.sentMessages).toContainEqual({
+      type: 'OFFSCREEN_START_DOWNLOAD',
+      target: 'offscreen',
+      jobId: pairedJob.jobId,
+      itemId: 'yt:vid1',
+      tabId: 60,
+      url: 'https://www.youtube.com/watch?v=vid1',
+      kind: 'youtube',
+      variantId: 'yt-adaptive-137',
+      variants: expect.arrayContaining([
+        expect.objectContaining({ id: 'yt-adaptive-137' }),
+        expect.objectContaining({ id: 'yt-muxed-18' }),
+      ]),
+      title: 'YT Demo',
+      referer: 'https://www.youtube.com/',
+      origin: 'https://www.youtube.com',
+    });
+  });
 });
 
 describe('background/index wiring', () => {
@@ -2432,6 +2532,141 @@ describe('background/index wiring', () => {
     expect(resErr).toHaveBeenCalledWith({
       ok: false,
       error: 'Could not establish connection',
+    });
+  });
+
+  it('upserts YouTube MediaItem from PAGE_MEDIA_FOUND youtubeData and propagates durationSeconds in PAGE_PREVIEW_UPDATED', async () => {
+    const session = createSessionStorageMock();
+    const dnr = createDnrMock();
+    let onMessageListener:
+      | ((
+          msg: unknown,
+          sender: chrome.runtime.MessageSender,
+          sendResponse: (res?: unknown) => void,
+        ) => boolean)
+      | undefined;
+
+    const fakeChrome = {
+      storage: { session },
+      action: { setBadgeText: vi.fn(async () => undefined) },
+      declarativeNetRequest: dnr,
+      webRequest: {
+        onBeforeSendHeaders: { addListener: vi.fn() },
+        onHeadersReceived: { addListener: vi.fn() },
+        onErrorOccurred: { addListener: vi.fn() },
+      },
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, url: 'https://www.youtube.com/watch?v=abc123' })),
+        sendMessage: vi.fn(async () => ({ ok: true })),
+        onRemoved: { addListener: vi.fn() },
+        onUpdated: { addListener: vi.fn() },
+        onActivated: { addListener: vi.fn() },
+      },
+      downloads: {
+        download: vi.fn(async () => 1),
+        cancel: vi.fn(async () => undefined),
+        onChanged: { addListener: vi.fn() },
+      },
+      offscreen: {
+        createDocument: vi.fn(async () => undefined),
+        closeDocument: vi.fn(async () => undefined),
+        hasDocument: vi.fn(async () => false),
+      },
+      runtime: {
+        id: 'ext-yt-test',
+        getURL: (p: string) => `chrome-extension://ext-yt-test/${p}`,
+        getContexts: vi.fn(async () => []),
+        sendMessage: vi.fn(async () => undefined),
+        onMessage: {
+          addListener: vi.fn((fn) => {
+            onMessageListener = fn;
+          }),
+        },
+        onConnect: { addListener: vi.fn() },
+      },
+    };
+
+    setupBackground(fakeChrome as unknown as typeof chrome);
+
+    const ytRes = vi.fn();
+    onMessageListener!(
+      {
+        type: 'PAGE_MEDIA_FOUND',
+        target: 'background',
+        urls: [],
+        title: 'Awesome YT Video',
+        pagePreview: {
+          posterUrl: 'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+          durationSeconds: 312,
+        },
+        youtubeData: {
+          videoId: 'abc123',
+          title: 'Awesome YT Video',
+          durationSeconds: 312,
+          thumbnailUrl: 'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+          cipheredOnly: false,
+          variants: [
+            {
+              id: 'yt-adaptive-137',
+              label: '1080p MP4',
+              height: 1080,
+              container: 'fmp4',
+              url: 'https://rr1.googlevideo.com/137',
+              audioUrl: 'https://rr1.googlevideo.com/140',
+              hasAudio: true,
+              supported: true,
+            },
+          ],
+        },
+      } satisfies RuntimeMessage,
+      {
+        tab: { id: 70, url: 'https://www.youtube.com/watch?v=abc123' } as chrome.tabs.Tab,
+        origin: 'https://www.youtube.com',
+      },
+      ytRes,
+    );
+    await vi.waitFor(() => expect(ytRes).toHaveBeenCalledWith({ ok: true }));
+
+    // Also test durationSeconds-only PAGE_PREVIEW_UPDATED
+    const previewRes = vi.fn();
+    onMessageListener!(
+      {
+        type: 'PAGE_PREVIEW_UPDATED',
+        target: 'background',
+        pagePreview: { durationSeconds: 315 },
+      } satisfies RuntimeMessage,
+      { tab: { id: 70, url: 'https://www.youtube.com/watch?v=abc123' } as chrome.tabs.Tab },
+      previewRes,
+    );
+    await vi.waitFor(() => expect(previewRes).toHaveBeenCalledWith({ ok: true }));
+
+    const stateRes = vi.fn();
+    onMessageListener!(
+      { type: 'GET_TAB_STATE', target: 'background', tabId: 70 },
+      {},
+      stateRes,
+    );
+    await vi.waitFor(() => expect(stateRes).toHaveBeenCalled());
+    const state = stateRes.mock.calls[0][0] as {
+      items: MediaItem[];
+      preview?: VideoPreviewMedia;
+    };
+
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({
+      id: 'yt:abc123',
+      kind: 'youtube',
+      url: 'https://www.youtube.com/watch?v=abc123',
+      title: 'Awesome YT Video',
+      durationSeconds: 312,
+      posterUrl: 'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+      cipheredOnly: false,
+      source: 'dom',
+    });
+    expect(state.items[0].youtubeVariants).toHaveLength(1);
+    expect(state.preview).toEqual({
+      posterUrl: 'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+      durationSeconds: 315,
     });
   });
 });

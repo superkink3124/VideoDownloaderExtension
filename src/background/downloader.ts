@@ -6,6 +6,7 @@ import type {
   ManifestInspectionResult,
   MediaItem,
   RuntimeMessage,
+  StreamVariant,
 } from '../shared/types';
 import type { HeaderRuleManager } from './headerRules';
 import type { JobStateStore, SessionStorageLike, TabStateStore } from './tabState';
@@ -480,7 +481,12 @@ export class DownloadCoordinator {
     }
     const item = await this.findMediaItem(job.tabId, job.itemId);
     if (item) {
-      return item.kind === 'hls' || item.kind === 'dash';
+      if (item.kind === 'hls' || item.kind === 'dash') {
+        return true;
+      }
+      if (item.kind === 'direct') {
+        return false;
+      }
     }
     if (job.downloadId !== undefined && typeof this.downloads.search === 'function') {
       try {
@@ -492,7 +498,7 @@ export class DownloadCoordinator {
         // Fallback below.
       }
     }
-    return job.status === 'saving';
+    return job.status === 'saving' || job.status === 'remuxing' || job.status === 'queued';
   }
 
   async inspectStream(
@@ -506,6 +512,22 @@ export class DownloadCoordinator {
         isDrm: false,
         variants: [],
         error: 'Media item not found.',
+      };
+    }
+    if (item.kind === 'youtube') {
+      return {
+        isLive: false,
+        isDrm: false,
+        ...(item.durationSeconds !== undefined
+          ? { durationSeconds: item.durationSeconds }
+          : {}),
+        variants: item.youtubeVariants ?? [],
+        ...(item.cipheredOnly
+          ? {
+              error:
+                'YouTube encrypted this stream (signatureCipher); pure-browser download without yt-dlp is unavailable for this video.',
+            }
+          : {}),
       };
     }
     if (item.kind !== 'hls' && item.kind !== 'dash') {
@@ -582,6 +604,66 @@ export class DownloadCoordinator {
 
       if (item.kind === 'direct') {
         return this.startDirectDownload(tabId, item, rawTitle);
+      }
+      if (item.kind === 'youtube') {
+        if (item.cipheredOnly) {
+          throw new Error(
+            'YouTube encrypted this stream (signatureCipher); pure-browser download without yt-dlp is unavailable for this video.',
+          );
+        }
+        const variants = item.youtubeVariants ?? [];
+        if (variants.length === 0) {
+          throw new Error('No downloadable YouTube stream variants found.');
+        }
+        let chosen: StreamVariant | undefined;
+        if (variantId !== undefined) {
+          chosen = variants.find((v) => v.id === variantId);
+          if (!chosen) {
+            throw new Error(`Stream variant not found: ${variantId}`);
+          }
+          if (!chosen.supported) {
+            throw new Error(
+              chosen.unsupportedReason ??
+                `Stream variant "${variantId}" is not supported.`,
+            );
+          }
+        } else {
+          chosen = variants.find((v) => v.supported);
+          if (!chosen) {
+            throw new Error(
+              variants[0]?.unsupportedReason ??
+                'No downloadable YouTube stream variants found.',
+            );
+          }
+        }
+
+        if (!chosen.audioUrl) {
+          const isAudioOnly =
+            chosen.id.startsWith('yt-audio-') ||
+            (!chosen.height &&
+              !chosen.width &&
+              Boolean(chosen.codecs && /mp4a/i.test(chosen.codecs)));
+          const extension =
+            chosen.container === 'webm' ? 'webm' : isAudioOnly ? 'm4a' : 'mp4';
+          return this.startDirectDownload(
+            tabId,
+            {
+              ...item,
+              kind: 'direct',
+              url: chosen.url,
+              extension,
+            },
+            rawTitle,
+          );
+        }
+
+        return this.startStreamDownload(
+          tabId,
+          { ...item, kind: 'youtube' },
+          rawTitle,
+          chosen.id,
+          [chosen.url, chosen.audioUrl],
+        );
       }
       if (item.kind !== 'hls' && item.kind !== 'dash') {
         throw new Error(`Unsupported stream download kind: ${item.kind}`);
@@ -694,9 +776,10 @@ export class DownloadCoordinator {
 
   private async startStreamDownload(
     tabId: number,
-    item: MediaItem & { kind: 'hls' | 'dash' },
+    item: MediaItem & { kind: 'hls' | 'dash' | 'youtube' },
     rawTitle: string,
     variantId?: string,
+    headerUrls?: string[],
   ): Promise<ActiveDownloadJob> {
     const filename = sanitizeFilename(rawTitle, 'mp4');
     this.pendingStreamStarts += 1;
@@ -706,7 +789,7 @@ export class DownloadCoordinator {
     try {
       try {
         ruleIds = await this.headerRules.acquireForUrls({
-          urls: [item.url],
+          urls: headerUrls && headerUrls.length > 0 ? headerUrls : [item.url],
           referer: item.referer,
           origin: item.origin,
         });
@@ -750,6 +833,9 @@ export class DownloadCoordinator {
             url: item.url,
             kind: item.kind,
             ...(variantId !== undefined ? { variantId } : {}),
+            ...(item.kind === 'youtube' && item.youtubeVariants
+              ? { variants: item.youtubeVariants }
+              : {}),
             title: rawTitle || 'video',
             ...(item.referer ? { referer: item.referer } : {}),
             ...(item.origin ? { origin: item.origin } : {}),

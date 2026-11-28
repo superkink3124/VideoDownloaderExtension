@@ -3,6 +3,7 @@ import type {
   RuntimeMessage,
   VideoPreviewMedia,
 } from '../shared/types.js';
+import { parseYouTubePlayerResponse } from '../shared/youtubeFormats.js';
 
 const DEFAULT_DEBOUNCE_MS = 250;
 const MAX_THUMBNAIL_WIDTH = 160;
@@ -10,6 +11,7 @@ const MAX_THUMBNAIL_HEIGHT = 90;
 const THUMBNAIL_JPEG_QUALITY = 0.65;
 const FOCUS_HIGHLIGHT_OUTLINE = '3px solid #2563eb';
 const FOCUS_HIGHLIGHT_DURATION_MS = 1500;
+const YT_PATH_VIDEO_RE = /^\/(?:shorts|embed|live)\/([^/?#]+)/;
 
 const activeFocusHighlights = new WeakMap<
   HTMLVideoElement,
@@ -48,11 +50,116 @@ function getDocBaseUri(doc?: Document | null): string {
   return doc?.baseURI || (typeof location !== 'undefined' ? location.href : '');
 }
 
+function getNormalizedPageUrl(doc?: Document | null): string {
+  const raw =
+    doc?.location?.href ||
+    (typeof location !== 'undefined' ? location.href : '') ||
+    doc?.baseURI ||
+    '';
+  if (!raw) {
+    return '';
+  }
+  try {
+    const parsed = new URL(raw);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    const hashIdx = raw.indexOf('#');
+    return hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  }
+}
+
+function extractYouTubeVideoIdFromUrl(rawUrl: string): string | null {
+  if (!rawUrl) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (/^(?:www\.|m\.)?youtu\.be$/i.test(parsed.hostname)) {
+      const shortId = parsed.pathname.split('/').filter(Boolean)[0]?.trim();
+      return shortId || null;
+    }
+    if (!/(?:^|\.)youtube\.com$/i.test(parsed.hostname)) {
+      return null;
+    }
+    const vParam = parsed.searchParams.get('v')?.trim();
+    if (vParam) {
+      return vParam;
+    }
+    const pathMatch = YT_PATH_VIDEO_RE.exec(parsed.pathname);
+    return pathMatch?.[1]?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractBackgroundImageUrl(rawValue: string | null | undefined, baseUri: string): string | null {
+  if (!rawValue) {
+    return null;
+  }
+  const match = /url\(\s*(['"]?)(.*?)\1\s*\)/i.exec(rawValue);
+  if (!match?.[2]) {
+    return null;
+  }
+  return resolveHttpUrl(match[2], baseUri);
+}
+
+function extractPageFallbackThumbnailUrl(doc: Document, baseUri: string): string | null {
+  const pageUrl = getNormalizedPageUrl(doc) || baseUri;
+  const urlVideoId = extractYouTubeVideoIdFromUrl(pageUrl);
+  if (urlVideoId) {
+    return `https://i.ytimg.com/vi/${encodeURIComponent(urlVideoId)}/hqdefault.jpg`;
+  }
+
+  const flexyVideoId = doc
+    .querySelector('ytd-watch-flexy[video-id]')
+    ?.getAttribute('video-id')
+    ?.trim();
+  if (flexyVideoId) {
+    return `https://i.ytimg.com/vi/${encodeURIComponent(flexyVideoId)}/hqdefault.jpg`;
+  }
+
+  const overlayEl = doc.querySelector('.ytp-cued-thumbnail-overlay-image');
+  if (overlayEl) {
+    const inlineStyle = (overlayEl as HTMLElement).style?.backgroundImage;
+    const styleAttr = overlayEl.getAttribute('style');
+    const styleBgMatch = styleAttr
+      ? /background-image\s*:\s*([^;]+)/i.exec(styleAttr)?.[1]
+      : undefined;
+    const overlayUrl =
+      extractBackgroundImageUrl(inlineStyle, baseUri) ??
+      extractBackgroundImageUrl(styleBgMatch, baseUri);
+    if (overlayUrl) {
+      return overlayUrl;
+    }
+  }
+
+  const metaSelectors: Array<[string, string]> = [
+    ['meta[property="og:image"]', 'content'],
+    ['meta[name="og:image"]', 'content'],
+    ['meta[name="twitter:image"]', 'content'],
+    ['meta[property="twitter:image"]', 'content'],
+    ['link[itemprop="thumbnailUrl"]', 'href'],
+    ['meta[itemprop="thumbnailUrl"]', 'content'],
+    ['link[rel="image_src"]', 'href'],
+  ];
+
+  for (const [selector, attr] of metaSelectors) {
+    const el = doc.querySelector(selector);
+    const resolved = resolveHttpUrl(el?.getAttribute(attr), baseUri);
+    if (resolved) {
+      return resolved;
+    }
+  }
+
+  return null;
+}
+
 function previewKey(preview?: VideoPreviewMedia): string {
   if (!preview) {
     return '';
   }
-  return `${preview.thumbnailDataUrl ?? ''}\0${preview.posterUrl ?? ''}`;
+  return `${preview.thumbnailDataUrl ?? ''}\0${preview.posterUrl ?? ''}\0${preview.durationSeconds ?? ''}`;
 }
 
 /**
@@ -102,6 +209,11 @@ export function captureVideoThumbnail(video: HTMLVideoElement): VideoPreviewMedi
     }
   }
 
+  const duration = video.duration;
+  if (typeof duration === 'number' && Number.isFinite(duration) && duration > 0) {
+    result.durationSeconds = duration;
+  }
+
   return result;
 }
 
@@ -146,6 +258,7 @@ export function collectPageMediaSnapshot(doc: Document = document): {
   const videoPreviews = new Map<Element, VideoPreviewMedia>();
   let bestThumb: { preview: VideoPreviewMedia; area: number } | null = null;
   let bestPoster: { preview: VideoPreviewMedia; area: number } | null = null;
+  let bestDuration: { duration: number; area: number } | null = null;
 
   for (const video of doc.querySelectorAll('video')) {
     const preview = captureVideoThumbnail(video);
@@ -154,6 +267,11 @@ export function collectPageMediaSnapshot(doc: Document = document): {
       video.videoWidth > 0 && video.videoHeight > 0
         ? video.videoWidth * video.videoHeight
         : 0;
+    if (preview.durationSeconds !== undefined) {
+      if (!bestDuration || area > bestDuration.area) {
+        bestDuration = { duration: preview.durationSeconds, area };
+      }
+    }
     if (preview.thumbnailDataUrl) {
       if (!bestThumb || area > bestThumb.area) {
         bestThumb = { preview, area };
@@ -165,7 +283,23 @@ export function collectPageMediaSnapshot(doc: Document = document): {
     }
   }
 
-  const pagePreview = bestThumb?.preview ?? bestPoster?.preview;
+  let pagePreview: VideoPreviewMedia | undefined =
+    bestThumb?.preview ?? bestPoster?.preview;
+  if (!pagePreview) {
+    const fallbackPoster = extractPageFallbackThumbnailUrl(doc, baseUri);
+    if (fallbackPoster || bestDuration) {
+      pagePreview = {
+        ...(fallbackPoster ? { posterUrl: fallbackPoster } : {}),
+        ...(bestDuration ? { durationSeconds: bestDuration.duration } : {}),
+      };
+    }
+  } else if (pagePreview.durationSeconds === undefined && bestDuration) {
+    pagePreview = {
+      ...pagePreview,
+      durationSeconds: bestDuration.duration,
+    };
+  }
+
   const entries: PageMediaEntry[] = [];
   const entryByUrl = new Map<string, PageMediaEntry>();
   const elements = doc.querySelectorAll('video, audio, source');
@@ -198,6 +332,9 @@ export function collectPageMediaSnapshot(doc: Document = document): {
         if (preview?.posterUrl) {
           entry.posterUrl = preview.posterUrl;
         }
+        if (preview?.durationSeconds !== undefined) {
+          entry.durationSeconds = preview.durationSeconds;
+        }
         entryByUrl.set(resolved, entry);
         entries.push(entry);
       } else if (preview) {
@@ -206,6 +343,9 @@ export function collectPageMediaSnapshot(doc: Document = document): {
         }
         if (!existing.posterUrl && preview.posterUrl) {
           existing.posterUrl = preview.posterUrl;
+        }
+        if (existing.durationSeconds === undefined && preview.durationSeconds !== undefined) {
+          existing.durationSeconds = preview.durationSeconds;
         }
       }
     }
@@ -289,6 +429,7 @@ export function focusPageVideo(doc: Document, url?: string): boolean {
 
 export interface MediaDetectorOptions {
   doc?: Document;
+  win?: Window;
   debounceMs?: number;
   sendMessage?: (message: RuntimeMessage) => Promise<unknown>;
 }
@@ -305,6 +446,7 @@ export function startMediaDetector(
   options: MediaDetectorOptions = {},
 ): MediaDetectorHandle {
   const doc = options.doc ?? document;
+  const win = options.win ?? (typeof window !== 'undefined' ? window : undefined);
   const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
   const sendMessage =
     options.sendMessage ??
@@ -315,9 +457,27 @@ export function startMediaDetector(
   const reportedEntryPreviews = new Map<string, string>();
   let lastPagePreviewKey = '';
   let lastReportedTitle: string | null = null;
+  let lastYoutubeKey = '';
+  let currentPageUrl = getNormalizedPageUrl(doc);
   let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
+  function checkUrlChangeAndReset(): boolean {
+    const nextPageUrl = getNormalizedPageUrl(doc);
+    if (nextPageUrl && nextPageUrl !== currentPageUrl) {
+      currentPageUrl = nextPageUrl;
+      reportedUrls.clear();
+      reportedEntryPreviews.clear();
+      lastPagePreviewKey = '';
+      lastReportedTitle = null;
+      lastYoutubeKey = '';
+      return true;
+    }
+    return false;
+  }
+
   function scanAndReport(): void {
+    checkUrlChangeAndReset();
+
     const snapshot = collectPageMediaSnapshot(doc);
     const newEntries = snapshot.entries.filter((entry) => !reportedUrls.has(entry.url));
 
@@ -352,7 +512,11 @@ export function startMediaDetector(
     const changedEntries: PageMediaEntry[] = [];
     for (const entry of snapshot.entries) {
       const nextEntryKey = previewKey(entry);
-      const hasPreview = Boolean(entry.thumbnailDataUrl || entry.posterUrl);
+      const hasPreview = Boolean(
+        entry.thumbnailDataUrl ||
+          entry.posterUrl ||
+          entry.durationSeconds !== undefined,
+      );
       if (hasPreview && nextEntryKey !== reportedEntryPreviews.get(entry.url)) {
         changedEntries.push(entry);
       }
@@ -376,6 +540,9 @@ export function startMediaDetector(
             : {}),
           ...(changedEntries[0]?.posterUrl
             ? { posterUrl: changedEntries[0].posterUrl }
+            : {}),
+          ...(changedEntries[0]?.durationSeconds !== undefined
+            ? { durationSeconds: changedEntries[0].durationSeconds }
             : {}),
         };
       void sendMessage({
@@ -418,6 +585,67 @@ export function startMediaDetector(
   };
   doc.addEventListener('loadstart', onMediaEvent, true);
   doc.addEventListener('loadeddata', onMediaEvent, true);
+  doc.addEventListener('loadedmetadata', onMediaEvent, true);
+  doc.addEventListener('durationchange', onMediaEvent, true);
+
+  const onNavigate = () => {
+    checkUrlChangeAndReset();
+    scheduleScan();
+  };
+  doc.addEventListener('yt-navigate-finish', onNavigate);
+  win?.addEventListener('yt-navigate-finish', onNavigate);
+  win?.addEventListener('popstate', onNavigate);
+
+  const onWindowMessage = (event: MessageEvent) => {
+    if (!win || event.source !== win) {
+      return;
+    }
+    const data = event.data as { source?: unknown; payload?: unknown } | null;
+    if (!data || typeof data !== 'object' || data.source !== 'vde-yt-player') {
+      return;
+    }
+
+    checkUrlChangeAndReset();
+
+    const parsed = parseYouTubePlayerResponse(data.payload);
+    if (!parsed) {
+      return;
+    }
+
+    const expectedVideoId = extractYouTubeVideoIdFromUrl(getNormalizedPageUrl(doc));
+    if (expectedVideoId && parsed.videoId !== expectedVideoId) {
+      return;
+    }
+
+    const ytKey = `${parsed.videoId}\0${parsed.title}\0${parsed.durationSeconds ?? ''}\0${parsed.variants.length}\0${parsed.cipheredOnly ? 1 : 0}`;
+    if (ytKey === lastYoutubeKey) {
+      return;
+    }
+    lastYoutubeKey = ytKey;
+
+    const ytPreview: VideoPreviewMedia | undefined =
+      parsed.thumbnailUrl || parsed.durationSeconds !== undefined
+        ? {
+            ...(parsed.thumbnailUrl ? { posterUrl: parsed.thumbnailUrl } : {}),
+            ...(parsed.durationSeconds !== undefined
+              ? { durationSeconds: parsed.durationSeconds }
+              : {}),
+          }
+        : undefined;
+    if (ytPreview) {
+      lastPagePreviewKey = previewKey(ytPreview);
+    }
+
+    void sendMessage({
+      type: 'PAGE_MEDIA_FOUND',
+      target: 'background',
+      urls: [],
+      ...(ytPreview ? { pagePreview: ytPreview } : {}),
+      title: parsed.title || doc.title || '',
+      youtubeData: parsed,
+    });
+  };
+  win?.addEventListener('message', onWindowMessage);
 
   return {
     rescan: scanAndReport,
@@ -430,6 +658,12 @@ export function startMediaDetector(
       observer = null;
       doc.removeEventListener('loadstart', onMediaEvent, true);
       doc.removeEventListener('loadeddata', onMediaEvent, true);
+      doc.removeEventListener('loadedmetadata', onMediaEvent, true);
+      doc.removeEventListener('durationchange', onMediaEvent, true);
+      doc.removeEventListener('yt-navigate-finish', onNavigate);
+      win?.removeEventListener('yt-navigate-finish', onNavigate);
+      win?.removeEventListener('popstate', onNavigate);
+      win?.removeEventListener('message', onWindowMessage);
     },
   };
 }

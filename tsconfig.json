@@ -17,6 +17,7 @@
     "tests/**/*.ts",
     "vite.config.ts",
     "vite.content.config.ts",
+    "vite.youtube.config.ts",
     "vitest.config.ts"
   ]
 }

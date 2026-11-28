@@ -47,14 +47,34 @@ function getActionApi(override?: ActionBadgeLike): ActionBadgeLike | undefined {
   return override ?? globalThis.chrome?.action;
 }
 
+function normalizePositiveDuration(duration?: number): number | undefined {
+  return typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+    ? duration
+    : undefined;
+}
+
 function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
   const thumbnailDataUrl = incoming.thumbnailDataUrl || existing.thumbnailDataUrl;
   const posterUrl = incoming.posterUrl || existing.posterUrl;
+  const durationSeconds =
+    normalizePositiveDuration(incoming.durationSeconds) ??
+    normalizePositiveDuration(existing.durationSeconds);
+  const youtubeVariants =
+    incoming.youtubeVariants && incoming.youtubeVariants.length > 0
+      ? incoming.youtubeVariants
+      : incoming.youtubeVariants !== undefined && !existing.youtubeVariants?.length
+        ? incoming.youtubeVariants
+        : existing.youtubeVariants;
+  const cipheredOnly =
+    incoming.cipheredOnly !== undefined ? incoming.cipheredOnly : existing.cipheredOnly;
   return {
     id: existing.id,
     tabId: existing.tabId,
     url: existing.url,
-    kind: incoming.mimeType ? incoming.kind : existing.kind,
+    kind:
+      incoming.mimeType || incoming.kind === 'youtube'
+        ? incoming.kind
+        : existing.kind,
     mimeType: incoming.mimeType || existing.mimeType,
     extension: incoming.extension || existing.extension,
     sizeBytes: incoming.sizeBytes !== undefined ? incoming.sizeBytes : existing.sizeBytes,
@@ -63,8 +83,11 @@ function mergeMediaItem(existing: MediaItem, incoming: MediaItem): MediaItem {
     origin: incoming.origin || existing.origin,
     detectedAt: Math.max(existing.detectedAt, incoming.detectedAt),
     source: existing.source === 'network' || incoming.source === 'network' ? 'network' : existing.source,
+    ...(durationSeconds !== undefined ? { durationSeconds } : {}),
     ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
     ...(posterUrl ? { posterUrl } : {}),
+    ...(youtubeVariants !== undefined ? { youtubeVariants } : {}),
+    ...(cipheredOnly !== undefined ? { cipheredOnly } : {}),
   };
 }
 
@@ -248,6 +271,10 @@ export class TabStateStore {
       if (prevBaseUrl === nextBaseUrl) {
         return false;
       }
+      if (prevBaseUrl === undefined) {
+        await storage.set({ [urlKey]: nextBaseUrl });
+        return false;
+      }
       await storage.remove([itemsKey, titleKey, previewKey]);
       await storage.set({ [urlKey]: nextBaseUrl });
       await this.setBadgeCount(tabId, 0);
@@ -261,7 +288,8 @@ export class TabStateStore {
     }
     const incomingThumb = preview.thumbnailDataUrl;
     const incomingPoster = preview.posterUrl;
-    if (!incomingThumb && !incomingPoster) {
+    const incomingDuration = normalizePositiveDuration(preview.durationSeconds);
+    if (!incomingThumb && !incomingPoster && incomingDuration === undefined) {
       return;
     }
     const previewKey = this.previewKey(tabId);
@@ -271,9 +299,12 @@ export class TabStateStore {
       const existing = stored[previewKey] as VideoPreviewMedia | undefined;
       const thumbnailDataUrl = incomingThumb || existing?.thumbnailDataUrl;
       const posterUrl = incomingPoster || existing?.posterUrl;
+      const durationSeconds =
+        incomingDuration ?? normalizePositiveDuration(existing?.durationSeconds);
       const merged: VideoPreviewMedia = {
         ...(thumbnailDataUrl ? { thumbnailDataUrl } : {}),
         ...(posterUrl ? { posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       };
       await storage.set({ [previewKey]: merged });
     });
@@ -292,12 +323,14 @@ export class TabStateStore {
         return undefined;
       }
       const candidate = raw as VideoPreviewMedia;
-      if (!candidate.thumbnailDataUrl && !candidate.posterUrl) {
+      const durationSeconds = normalizePositiveDuration(candidate.durationSeconds);
+      if (!candidate.thumbnailDataUrl && !candidate.posterUrl && durationSeconds === undefined) {
         return undefined;
       }
       return {
         ...(candidate.thumbnailDataUrl ? { thumbnailDataUrl: candidate.thumbnailDataUrl } : {}),
         ...(candidate.posterUrl ? { posterUrl: candidate.posterUrl } : {}),
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       };
     });
   }
