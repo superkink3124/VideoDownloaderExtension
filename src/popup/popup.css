@@ -19,6 +19,8 @@
   --hls-text: #5b21b6;
   --dash-bg: #dbeafe;
   --dash-text: #1e40af;
+  --youtube-bg: #fee2e2;
+  --youtube-text: #991b1b;
   --direct-bg: #e2e8f0;
   --direct-text: #334155;
 }
@@ -44,6 +46,8 @@
     --hls-text: #ede9fe;
     --dash-bg: #1e3a8a;
     --dash-text: #dbeafe;
+    --youtube-bg: #7f1d1d;
+    --youtube-text: #fecaca;
     --direct-bg: #334155;
     --direct-text: #e2e8f0;
   }
@@ -152,10 +156,20 @@ body {
   gap: 10px;
 }
 
-.media-thumb {
+.thumb-wrap {
+  position: relative;
   width: 88px;
   height: 50px;
   flex-shrink: 0;
+}
+
+.thumb-wrap.thumb-previewable {
+  cursor: pointer;
+}
+
+.media-thumb {
+  width: 100%;
+  height: 100%;
   border-radius: 6px;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -164,6 +178,48 @@ body {
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.thumb-play-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.2);
+  color: #ffffff;
+  opacity: 0.72;
+  transition: opacity 120ms ease, background 120ms ease;
+  pointer-events: none;
+  border-radius: 6px;
+  z-index: 1;
+}
+
+.thumb-wrap.thumb-previewable:hover .thumb-play-overlay {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.36);
+}
+
+.thumb-play-icon {
+  width: 20px;
+  height: 20px;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+}
+
+.thumb-duration {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .media-thumb-img {
@@ -254,11 +310,21 @@ body {
   color: var(--dash-text);
 }
 
+.badge-youtube {
+  background: var(--youtube-bg);
+  color: var(--youtube-text);
+}
+
 .badge-direct,
 .badge-size,
-.badge-audio {
+.badge-audio,
+.badge-duration {
   background: var(--direct-bg);
   color: var(--direct-text);
+}
+
+.badge-duration {
+  font-variant-numeric: tabular-nums;
 }
 
 .media-url {

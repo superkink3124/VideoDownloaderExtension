@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initPopup, sortMediaItems, type TabStateResponse } from '../src/popup/index';
 import type {
   HlsLoaderCallbacks,
@@ -24,9 +24,12 @@ function makeItem(overrides: Partial<MediaItem> = {}): MediaItem {
     source: overrides.source ?? 'network',
     mimeType: overrides.mimeType,
     sizeBytes: overrides.sizeBytes,
+    durationSeconds: overrides.durationSeconds,
     title: overrides.title,
     thumbnailDataUrl: overrides.thumbnailDataUrl,
     posterUrl: overrides.posterUrl,
+    youtubeVariants: overrides.youtubeVariants,
+    cipheredOnly: overrides.cipheredOnly,
   };
 }
 
@@ -156,6 +159,10 @@ function setupPopupHarness(initialState: TabStateResponse) {
 describe('popup UI', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('sorts hls/dash and direct video items before audio items', () => {
@@ -1144,5 +1151,369 @@ describe('popup UI', () => {
     await vi.waitFor(() =>
       expect(dashCard.querySelector('.inline-warning')).toBeNull(),
     );
+  });
+
+  it('formats MM:SS and H:MM:SS duration badges on video thumbnails and audio badge chips', async () => {
+    const h = setupPopupHarness({
+      preview: { durationSeconds: 3665 },
+      items: [
+        makeItem({
+          id: 'vid-mmss',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Short Video',
+          url: 'https://cdn.example.com/short.mp4',
+          durationSeconds: 283,
+          detectedAt: 4000,
+        }),
+        makeItem({
+          id: 'vid-fallback-hhmmss',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Long Stream',
+          url: 'https://cdn.example.com/long.m3u8',
+          detectedAt: 3000,
+        }),
+        makeItem({
+          id: 'vid-invalid-dur',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Zero Duration',
+          url: 'https://cdn.example.com/zero.mp4',
+          durationSeconds: 0,
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'aud-dur',
+          kind: 'direct',
+          extension: 'mp3',
+          mimeType: 'audio/mpeg',
+          title: 'Track With Duration',
+          url: 'https://cdn.example.com/track.mp3',
+          durationSeconds: 185,
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const shortCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="vid-mmss"]')!;
+    expect(shortCard.querySelector('.thumb-wrap .thumb-duration')?.textContent).toBe('04:43');
+
+    const longCard = h.root.querySelector<HTMLElement>(
+      '.media-card[data-item-id="vid-fallback-hhmmss"]',
+    )!;
+    expect(longCard.querySelector('.thumb-wrap .thumb-duration')?.textContent).toBe('1:01:05');
+
+    // Note: vid-invalid-dur has durationSeconds: 0 (not positive), so it should NOT show 00:00
+    // (either falls back to tabPreview or omits if invalid; specifically never '00:00')
+    const zeroCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="vid-invalid-dur"]')!;
+    expect(zeroCard.querySelector('.thumb-duration')?.textContent).not.toBe('00:00');
+
+    const audioCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="aud-dur"]')!;
+    expect(audioCard.querySelector('.thumb-wrap')).toBeNull();
+    expect(audioCard.querySelector('.badge-duration')?.textContent).toBe('03:05');
+  });
+
+  it('supports 200ms hover-to-preview, mouseleave cancel, close suppression, and click toggle on .thumb-wrap', async () => {
+    vi.useFakeTimers();
+
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'dir-hover',
+          kind: 'direct',
+          extension: 'mp4',
+          title: 'Hover Video',
+          url: 'https://cdn.example.com/hover.mp4',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'dash-no-hover',
+          kind: 'dash',
+          extension: 'mpd',
+          title: 'DASH Video',
+          url: 'https://cdn.example.com/dash.mpd',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const dirCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dir-hover"]')!;
+    const thumbWrap = dirCard.querySelector<HTMLElement>('.thumb-wrap')!;
+    expect(thumbWrap).not.toBeNull();
+    expect(thumbWrap.querySelector('.thumb-play-overlay')).not.toBeNull();
+
+    const dashCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="dash-no-hover"]')!;
+    const dashThumb = dashCard.querySelector<HTMLElement>('.thumb-wrap')!;
+    expect(dashThumb.querySelector('.thumb-play-overlay')).toBeNull();
+
+    // Hovering DASH thumb does not trigger preview
+    dashThumb.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.sentMessages.some((m) => m.type === 'START_PREVIEW')).toBe(false);
+
+    // Leaving before 200ms cancels hover preview
+    thumbWrap.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(150);
+    thumbWrap.dispatchEvent(new MouseEvent('mouseleave'));
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.sentMessages.some((m) => m.type === 'START_PREVIEW')).toBe(false);
+
+    // Hovering for 200ms triggers START_PREVIEW
+    thumbWrap.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel video')).not.toBeNull());
+    expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(1);
+
+    // Explicit Close suppresses immediate hover re-trigger until mouseleave
+    dirCard.querySelector<HTMLButtonElement>('button[data-action="close"]')!.click();
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel')).toBeNull());
+
+    thumbWrap.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(1);
+
+    // After mouseleave, hovering again triggers preview
+    thumbWrap.dispatchEvent(new MouseEvent('mouseleave'));
+    thumbWrap.dispatchEvent(new MouseEvent('mouseenter'));
+    await vi.advanceTimersByTimeAsync(200);
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel video')).not.toBeNull());
+    expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(2);
+
+    // Clicking .thumb-wrap immediately toggles preview off, then back on
+    thumbWrap.click();
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel')).toBeNull());
+    expect(h.sentMessages.filter((m) => m.type === 'STOP_PREVIEW')).toHaveLength(2);
+
+    thumbWrap.click();
+    await vi.waitFor(() => expect(dirCard.querySelector('.preview-panel video')).not.toBeNull());
+    expect(h.sentMessages.filter((m) => m.type === 'START_PREVIEW')).toHaveLength(3);
+  });
+
+  it('renders distinct .media-url labels when multiple items share hostname/lastSegment and warns when hasAudio is false', async () => {
+    const h = setupPopupHarness({
+      items: [
+        makeItem({
+          id: 'hls-path-1',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Stream 1080p',
+          url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/123/itag/137/file/index.m3u8',
+          detectedAt: 4000,
+        }),
+        makeItem({
+          id: 'hls-path-2',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Stream Audio',
+          url: 'https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/123/itag/140/file/index.m3u8',
+          detectedAt: 3000,
+        }),
+        makeItem({
+          id: 'hls-query-1',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Query Stream A',
+          url: 'https://edge.example.com/live/index.m3u8?itag=137&id=alpha',
+          detectedAt: 2000,
+        }),
+        makeItem({
+          id: 'hls-query-2',
+          kind: 'hls',
+          extension: 'm3u8',
+          title: 'Query Stream B',
+          url: 'https://edge.example.com/live/index.m3u8?itag=140&id=alpha',
+          detectedAt: 1000,
+        }),
+      ],
+      jobs: [],
+    });
+
+    h.setInspectResult({
+      isLive: false,
+      isDrm: false,
+      hasAudio: false,
+      variants: [
+        {
+          id: 'v-1080-noaudio',
+          label: '1080p',
+          height: 1080,
+          container: 'fmp4',
+          url: 'https://manifest.googlevideo.com/video.m3u8',
+          hasAudio: false,
+          supported: true,
+        },
+      ],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    const pathLabel1 = h.root.querySelector(
+      '.media-card[data-item-id="hls-path-1"] .media-url',
+    )?.textContent;
+    const pathLabel2 = h.root.querySelector(
+      '.media-card[data-item-id="hls-path-2"] .media-url',
+    )?.textContent;
+    expect(pathLabel1).toBeTruthy();
+    expect(pathLabel2).toBeTruthy();
+    expect(pathLabel1).not.toBe(pathLabel2);
+    expect(pathLabel1).toContain('137');
+    expect(pathLabel2).toContain('140');
+
+    const queryLabel1 = h.root.querySelector(
+      '.media-card[data-item-id="hls-query-1"] .media-url',
+    )?.textContent;
+    const queryLabel2 = h.root.querySelector(
+      '.media-card[data-item-id="hls-query-2"] .media-url',
+    )?.textContent;
+    expect(queryLabel1).not.toBe(queryLabel2);
+    expect(queryLabel1).toContain('itag=137');
+    expect(queryLabel2).toContain('itag=140');
+
+    // Inspect hls-path-1 and verify video-only warning & option suffix while Download stays enabled
+    const card1 = h.root.querySelector<HTMLElement>('.media-card[data-item-id="hls-path-1"]')!;
+    card1.querySelector<HTMLButtonElement>('button[data-action="inspect"]')!.click();
+
+    await vi.waitFor(() => expect(card1.querySelector('select.variant-select')).not.toBeNull());
+    const optionText = card1.querySelector('select.variant-select option')!.textContent!;
+    expect(optionText).toContain('video only');
+    expect(card1.textContent?.toLowerCase()).toContain('video only');
+    expect(card1.querySelector<HTMLButtonElement>('button[data-action="download"]')!.disabled).toBe(
+      false,
+    );
+  });
+
+  it('renders YouTube cards with YT badge, immediate quality dropdown, Focus/Preview switching, Download, and cipheredOnly warning', async () => {
+    const directItem = makeItem({
+      id: 'dir-low',
+      kind: 'direct',
+      extension: 'mp4',
+      title: 'Direct Lower',
+      detectedAt: 9000,
+    });
+    const ytItem = makeItem({
+      id: 'yt:abc123',
+      kind: 'youtube',
+      extension: 'mp4',
+      title: 'YouTube Demo',
+      url: 'https://www.youtube.com/watch?v=abc123',
+      durationSeconds: 305,
+      posterUrl: 'https://i.ytimg.com/vi/abc123/hqdefault.jpg',
+      detectedAt: 5000,
+      youtubeVariants: [
+        {
+          id: 'yt-adaptive-137',
+          label: '1080p MP4',
+          height: 1080,
+          container: 'fmp4',
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=137',
+          audioUrl: 'https://rr1.googlevideo.com/videoplayback?itag=140',
+          hasAudio: true,
+          supported: true,
+        },
+        {
+          id: 'yt-muxed-18',
+          label: '360p MP4',
+          height: 360,
+          container: 'fmp4',
+          url: 'https://rr1.googlevideo.com/videoplayback?itag=18',
+          hasAudio: true,
+          supported: true,
+        },
+      ],
+    });
+    const ytCiphered = makeItem({
+      id: 'yt:ciphered',
+      kind: 'youtube',
+      extension: 'mp4',
+      title: 'Ciphered Video',
+      url: 'https://www.youtube.com/watch?v=ciphered',
+      detectedAt: 4000,
+      youtubeVariants: [],
+      cipheredOnly: true,
+    });
+
+    expect(sortMediaItems([directItem, ytItem]).map((i) => i.id)).toEqual([
+      'yt:abc123',
+      'dir-low',
+    ]);
+
+    const h = setupPopupHarness({
+      items: [directItem, ytItem, ytCiphered],
+      jobs: [],
+    });
+
+    await initPopup(h.root, { chrome: h.chromeMock as unknown as typeof chrome });
+
+    // No INSPECT_STREAM call needed for YouTube cards
+    expect(h.sentMessages.some((m) => m.type === 'INSPECT_STREAM')).toBe(false);
+
+    const ytCard = h.root.querySelector<HTMLElement>('.media-card[data-item-id="yt:abc123"]')!;
+    expect(ytCard.querySelector('.badge-youtube')?.textContent).toBe('YT');
+    expect(ytCard.querySelector('.thumb-duration')?.textContent).toBe('05:05');
+    expect(ytCard.querySelector('button[data-action="inspect"]')).toBeNull();
+
+    // Paired adaptive variant initially selected -> Focus present, Preview absent
+    const select = ytCard.querySelector<HTMLSelectElement>('select.variant-select')!;
+    expect(select).not.toBeNull();
+    expect(select.value).toBe('yt-adaptive-137');
+    expect(ytCard.querySelector('button[data-action="focus"]')).not.toBeNull();
+    expect(ytCard.querySelector('button[data-action="preview"]')).toBeNull();
+
+    // Switching to muxed direct variant enables Preview
+    select.value = 'yt-muxed-18';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    expect(ytCard.querySelector('button[data-action="preview"]')).not.toBeNull();
+    expect(ytCard.querySelector('button[data-action="focus"]')).not.toBeNull();
+
+    // Preview on muxed YouTube variant uses variant.url
+    ytCard.querySelector<HTMLButtonElement>('button[data-action="preview"]')!.click();
+    await vi.waitFor(() => expect(ytCard.querySelector('.preview-panel video')).not.toBeNull());
+    expect(h.sentMessages).toContainEqual({
+      type: 'START_PREVIEW',
+      target: 'background',
+      tabId: 5,
+      itemId: 'yt:abc123',
+      extraUrls: ['https://rr1.googlevideo.com/videoplayback?itag=18'],
+    });
+
+    // Download sends selected variantId
+    ytCard.querySelector<HTMLButtonElement>('button[data-action="download"]')!.click();
+    await vi.waitFor(() =>
+      expect(h.sentMessages).toContainEqual({
+        type: 'START_DOWNLOAD',
+        target: 'background',
+        tabId: 5,
+        itemId: 'yt:abc123',
+        variantId: 'yt-muxed-18',
+      }),
+    );
+
+    // Focus button sends FOCUS_PAGE_VIDEO
+    ytCard.querySelector<HTMLButtonElement>('button[data-action="focus"]')!.click();
+    await vi.waitFor(() =>
+      expect(h.sentMessages).toContainEqual({
+        type: 'FOCUS_PAGE_VIDEO',
+        target: 'background',
+        tabId: 5,
+        url: 'https://www.youtube.com/watch?v=abc123',
+      }),
+    );
+
+    // Ciphered-only YouTube card shows inline warning and disables Download
+    const cipherCard = h.root.querySelector<HTMLElement>(
+      '.media-card[data-item-id="yt:ciphered"]',
+    )!;
+    expect(cipherCard.querySelector('.inline-warning')?.textContent).toContain('signatureCipher');
+    expect(cipherCard.querySelector<HTMLButtonElement>('button[data-action="download"]')!.disabled).toBe(
+      true,
+    );
+    expect(cipherCard.querySelector('button[data-action="inspect"]')).toBeNull();
   });
 });

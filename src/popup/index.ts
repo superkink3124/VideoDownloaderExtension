@@ -6,6 +6,7 @@ import type {
   ManifestInspectionResult,
   MediaItem,
   RuntimeMessage,
+  StreamVariant,
   VideoPreviewMedia,
 } from '../shared/types.js';
 import { mountVideoPreview, type HlsStaticLike } from './previewPlayer.js';
@@ -33,7 +34,10 @@ interface CardNodes {
   itemId: string;
   card: HTMLElement;
   headerEl: HTMLDivElement;
+  thumbWrapEl?: HTMLDivElement;
   thumbEl?: HTMLDivElement;
+  durationBadgeEl?: HTMLSpanElement;
+  playOverlayEl?: HTMLSpanElement;
   renderedThumbSrc?: string;
   metaEl: HTMLDivElement;
   titleEl: HTMLDivElement;
@@ -64,7 +68,7 @@ function isAudioItem(item: MediaItem): boolean {
 }
 
 function getSortRank(item: MediaItem): number {
-  if (item.kind === 'hls' || item.kind === 'dash') {
+  if (item.kind === 'hls' || item.kind === 'dash' || item.kind === 'youtube') {
     return 0;
   }
   if (!isAudioItem(item)) {
@@ -102,11 +106,152 @@ function formatBytes(bytes?: number): string | undefined {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function extractUrlLabel(rawUrl: string): string {
+const PRIORITY_URL_QUERY_KEYS = [
+  'itag',
+  'id',
+  'v',
+  'quality',
+  'res',
+  'format',
+  'mime',
+  'type',
+  'stream',
+  'name',
+];
+
+export function formatDuration(seconds?: number): string | undefined {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return undefined;
+  }
+  const total = Math.floor(seconds);
+  if (total <= 0) {
+    return undefined;
+  }
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const mm = String(mins).padStart(2, '0');
+  const ss = String(secs).padStart(2, '0');
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function getBaseUrlLabel(parsed: URL): string {
+  const segment = parsed.pathname.split('/').filter(Boolean).pop();
+  return segment ? `${parsed.hostname}/${segment}` : parsed.hostname;
+}
+
+function truncateLabelToken(value: string, maxLen = 20): string {
+  return value.length > maxLen ? `${value.slice(0, maxLen - 1)}…` : value;
+}
+
+function extractDistinguishingPath(parsed: URL, others: URL[]): string | undefined {
+  const segs = parsed.pathname.split('/').filter(Boolean);
+  if (segs.length <= 1) {
+    return undefined;
+  }
+  const lastIdx = segs.length - 1;
+  for (let offset = 1; offset <= lastIdx; offset += 1) {
+    const idx = lastIdx - offset;
+    const val = segs[idx];
+    const differs = others.some((other) => {
+      const otherSegs = other.pathname.split('/').filter(Boolean);
+      const otherIdx = otherSegs.length - 1 - offset;
+      return otherIdx < 0 || otherSegs[otherIdx] !== val;
+    });
+    if (differs) {
+      const prev = idx > 0 ? segs[idx - 1] : undefined;
+      if (prev && /^[a-z_][a-z0-9_-]{0,12}$/i.test(prev) && !/^\d+$/.test(prev)) {
+        return `${truncateLabelToken(prev)}/${truncateLabelToken(val)}`;
+      }
+      return truncateLabelToken(val);
+    }
+  }
+  return undefined;
+}
+
+function extractDistinguishingQuery(parsed: URL, others: URL[]): string | undefined {
+  const allKeys = new Set<string>();
+  for (const key of parsed.searchParams.keys()) {
+    allKeys.add(key);
+  }
+  const differingKeys: string[] = [];
+  for (const key of allKeys) {
+    const val = parsed.searchParams.get(key) ?? '';
+    if (others.some((other) => (other.searchParams.get(key) ?? '') !== val)) {
+      differingKeys.push(key);
+    }
+  }
+  if (differingKeys.length === 0) {
+    return undefined;
+  }
+  differingKeys.sort((a, b) => {
+    const ia = PRIORITY_URL_QUERY_KEYS.indexOf(a);
+    const ib = PRIORITY_URL_QUERY_KEYS.indexOf(b);
+    if (ia !== -1 && ib !== -1) {
+      return ia - ib;
+    }
+    if (ia !== -1) {
+      return -1;
+    }
+    if (ib !== -1) {
+      return 1;
+    }
+    return 0;
+  });
+  const parts = differingKeys.slice(0, 2).map((key) => {
+    const val = parsed.searchParams.get(key) ?? '';
+    return val ? `${key}=${truncateLabelToken(val, 16)}` : key;
+  });
+  return parts.length > 0 ? parts.join('&') : undefined;
+}
+
+export function extractUrlLabel(rawUrl: string, allItems?: MediaItem[]): string {
   try {
     const parsed = new URL(rawUrl);
-    const segment = parsed.pathname.split('/').filter(Boolean).pop();
-    return segment ? `${parsed.hostname}/${segment}` : parsed.hostname;
+    const base = getBaseUrlLabel(parsed);
+    if (!allItems || allItems.length <= 1) {
+      return base;
+    }
+
+    const collidingMap = new Map<string, URL>();
+    for (const item of allItems) {
+      try {
+        const candidate = new URL(item.url);
+        if (getBaseUrlLabel(candidate) === base) {
+          collidingMap.set(candidate.href, candidate);
+        }
+      } catch {
+        // Ignore unparseable URLs when grouping collisions.
+      }
+    }
+
+    if (collidingMap.size <= 1) {
+      return base;
+    }
+
+    const others = Array.from(collidingMap.values()).filter((u) => u.href !== parsed.href);
+    if (others.length === 0) {
+      return base;
+    }
+
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    const lastSeg = segs.pop();
+    const distPath = extractDistinguishingPath(parsed, others);
+    const distQuery = extractDistinguishingQuery(parsed, others);
+
+    let label = base;
+    if (distPath && lastSeg) {
+      label = `${parsed.hostname}/…/${distPath}/${lastSeg}`;
+    } else if (distPath) {
+      label = `${parsed.hostname}/…/${distPath}`;
+    }
+
+    if (distQuery) {
+      label = `${label}?${distQuery}`;
+    } else if (!distPath && parsed.search) {
+      label = `${label}${truncateLabelToken(parsed.search, 28)}`;
+    }
+    return label;
   } catch {
     return rawUrl;
   }
@@ -134,6 +279,9 @@ function formatKindBadge(item: MediaItem): string {
   }
   if (item.kind === 'dash') {
     return 'DASH';
+  }
+  if (item.kind === 'youtube') {
+    return 'YT';
   }
   if (item.extension) {
     return item.extension.toUpperCase();
@@ -235,13 +383,31 @@ function createThumbPlaceholderSvg(): SVGSVGElement {
   return svg;
 }
 
-function isPreviewableItem(item: MediaItem): boolean {
-  return item.kind === 'hls' || (item.kind === 'direct' && !isAudioItem(item));
+function createThumbPlayOverlay(): HTMLSpanElement {
+  const overlay = document.createElement('span');
+  overlay.className = 'thumb-play-overlay';
+  overlay.setAttribute('aria-hidden', 'true');
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'thumb-play-icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const play = document.createElementNS(SVG_NS, 'polygon');
+  play.setAttribute('points', '8,5.5 19,12 8,18.5');
+  svg.appendChild(play);
+
+  overlay.appendChild(svg);
+  return overlay;
 }
 
 function buildVariantKey(inspection: ManifestInspectionResult): string {
   return inspection.variants
-    .map((v) => `${v.id}:${v.label}:${v.supported ? '1' : '0'}:${v.unsupportedReason ?? ''}`)
+    .map(
+      (v) =>
+        `${v.id}:${v.label}:${v.hasAudio === false ? '0' : '1'}:${v.supported ? '1' : '0'}:${v.unsupportedReason ?? ''}`,
+    )
     .join('|');
 }
 
@@ -271,6 +437,48 @@ export async function initPopup(
   let activePreview: ActivePreviewState | null = null;
   let startingPreviewItemId: string | null = null;
   let previewRequestSeq = 0;
+  const HOVER_PREVIEW_DELAY_MS = 200;
+  let hoverPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverPreviewItemId: string | null = null;
+  let hoverSuppressedItemId: string | null = null;
+
+  function clearHoverPreviewTimer(): void {
+    if (hoverPreviewTimer !== null) {
+      clearTimeout(hoverPreviewTimer);
+      hoverPreviewTimer = null;
+    }
+    hoverPreviewItemId = null;
+  }
+
+  function getSelectedVariant(item: MediaItem): StreamVariant | undefined {
+    const inspection = inspectionsByItemId.get(item.id);
+    const variants = inspection?.variants ?? item.youtubeVariants ?? [];
+    if (variants.length === 0) {
+      return undefined;
+    }
+    const chosenId = selectedVariantByItemId.get(item.id);
+    if (chosenId) {
+      const found = variants.find((v) => v.id === chosenId);
+      if (found) {
+        return found;
+      }
+    }
+    return variants.find((v) => v.supported) ?? variants[0];
+  }
+
+  function isPreviewableItem(item: MediaItem): boolean {
+    if (item.kind === 'hls') {
+      return true;
+    }
+    if (item.kind === 'direct') {
+      return !isAudioItem(item);
+    }
+    if (item.kind === 'youtube') {
+      const variant = getSelectedVariant(item);
+      return Boolean(variant && variant.supported && variant.url && !variant.audioUrl);
+    }
+    return false;
+  }
 
   const previewPort = chromeApi.runtime.connect?.({ name: 'popup-preview' });
 
@@ -405,22 +613,120 @@ export async function initPopup(
     };
   }
 
-  function updateCardThumb(nodes: CardNodes, item: MediaItem): void {
+  function updateCardThumb(
+    nodes: CardNodes,
+    item: MediaItem,
+    durationText: string | undefined,
+    previewable: boolean,
+  ): void {
     if (isAudioItem(item)) {
-      if (nodes.thumbEl) {
-        nodes.thumbEl.remove();
+      if (nodes.thumbWrapEl) {
+        nodes.thumbWrapEl.remove();
+        nodes.thumbWrapEl = undefined;
         nodes.thumbEl = undefined;
+        nodes.durationBadgeEl = undefined;
+        nodes.playOverlayEl = undefined;
         nodes.renderedThumbSrc = undefined;
       }
       return;
     }
 
-    if (!nodes.thumbEl) {
+    if (!nodes.thumbWrapEl) {
+      const thumbWrapEl = document.createElement('div');
+      thumbWrapEl.className = 'thumb-wrap';
+
       const thumbEl = document.createElement('div');
       thumbEl.className = 'media-thumb';
+      thumbWrapEl.appendChild(thumbEl);
+
+      thumbWrapEl.addEventListener('mouseenter', () => {
+        const latest = itemById.get(item.id);
+        if (
+          destroyed ||
+          !latest ||
+          !isPreviewableItem(latest) ||
+          activePreview?.itemId === latest.id ||
+          startingPreviewItemId === latest.id ||
+          hoverSuppressedItemId === latest.id
+        ) {
+          return;
+        }
+        clearHoverPreviewTimer();
+        hoverPreviewItemId = latest.id;
+        hoverPreviewTimer = setTimeout(() => {
+          const currentItem = itemById.get(item.id);
+          hoverPreviewTimer = null;
+          hoverPreviewItemId = null;
+          if (
+            destroyed ||
+            !currentItem ||
+            !isPreviewableItem(currentItem) ||
+            activePreview?.itemId === currentItem.id ||
+            startingPreviewItemId === currentItem.id ||
+            hoverSuppressedItemId === currentItem.id
+          ) {
+            return;
+          }
+          void handleStartPreview(currentItem);
+        }, HOVER_PREVIEW_DELAY_MS);
+      });
+
+      thumbWrapEl.addEventListener('mouseleave', () => {
+        if (hoverPreviewItemId === item.id) {
+          clearHoverPreviewTimer();
+        }
+        if (hoverSuppressedItemId === item.id) {
+          hoverSuppressedItemId = null;
+        }
+      });
+
+      thumbWrapEl.addEventListener('click', () => {
+        const latest = itemById.get(item.id);
+        if (!latest || (!isPreviewableItem(latest) && activePreview?.itemId !== latest.id)) {
+          return;
+        }
+        clearHoverPreviewTimer();
+        if (activePreview?.itemId === latest.id) {
+          hoverSuppressedItemId = latest.id;
+          previewRequestSeq += 1;
+          void closeActivePreview();
+          return;
+        }
+        hoverSuppressedItemId = null;
+        void handleStartPreview(latest);
+      });
+
+      nodes.thumbWrapEl = thumbWrapEl;
       nodes.thumbEl = thumbEl;
-      nodes.headerEl.insertBefore(thumbEl, nodes.metaEl);
+      nodes.headerEl.insertBefore(thumbWrapEl, nodes.metaEl);
     }
+
+    nodes.thumbWrapEl.classList.toggle('thumb-previewable', previewable);
+
+    if (previewable) {
+      if (!nodes.playOverlayEl) {
+        nodes.playOverlayEl = createThumbPlayOverlay();
+        nodes.thumbWrapEl.appendChild(nodes.playOverlayEl);
+      }
+    } else if (nodes.playOverlayEl) {
+      nodes.playOverlayEl.remove();
+      nodes.playOverlayEl = undefined;
+    }
+
+    if (durationText) {
+      if (!nodes.durationBadgeEl) {
+        const durationBadgeEl = document.createElement('span');
+        durationBadgeEl.className = 'thumb-duration';
+        nodes.durationBadgeEl = durationBadgeEl;
+        nodes.thumbWrapEl.appendChild(durationBadgeEl);
+      }
+      nodes.durationBadgeEl.textContent = durationText;
+    } else if (nodes.durationBadgeEl) {
+      nodes.durationBadgeEl.remove();
+      nodes.durationBadgeEl = undefined;
+    }
+
+    const thumbEl = nodes.thumbEl!;
 
     const nextThumbSrc =
       getSafeThumbnailUrl(item.thumbnailDataUrl) ??
@@ -431,10 +737,10 @@ export async function initPopup(
     if (!nextThumbSrc) {
       nodes.renderedThumbSrc = undefined;
       if (
-        nodes.thumbEl.querySelector('img') ||
-        !nodes.thumbEl.querySelector('svg')
+        thumbEl.querySelector('img') ||
+        !thumbEl.querySelector('svg')
       ) {
-        nodes.thumbEl.replaceChildren(createThumbPlaceholderSvg());
+        thumbEl.replaceChildren(createThumbPlaceholderSvg());
       }
       return;
     }
@@ -454,14 +760,25 @@ export async function initPopup(
       if (nodes.renderedThumbSrc !== nextThumbSrc) {
         return;
       }
-      nodes.thumbEl?.replaceChildren(createThumbPlaceholderSvg());
+      thumbEl.replaceChildren(createThumbPlaceholderSvg());
     });
     img.src = nextThumbSrc;
-    nodes.thumbEl.replaceChildren(img);
+    thumbEl.replaceChildren(img);
   }
 
   function updateCardNodes(nodes: CardNodes, item: MediaItem): void {
-    updateCardThumb(nodes, item);
+    const job = jobsByItemId.get(item.id);
+    const isJobActive = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
+    const inspection = inspectionsByItemId.get(item.id);
+    const isStream =
+      item.kind === 'hls' || item.kind === 'dash' || item.kind === 'youtube';
+    const isAudio = isAudioItem(item);
+
+    const resolvedDuration =
+      item.durationSeconds ??
+      inspection?.durationSeconds ??
+      (!isAudio ? tabPreview?.durationSeconds : undefined);
+    const durationText = formatDuration(resolvedDuration);
 
     const displayTitle = extractDisplayTitle(item);
     nodes.titleEl.textContent = displayTitle;
@@ -473,11 +790,18 @@ export async function initPopup(
     kindBadge.textContent = formatKindBadge(item);
     badges.push(kindBadge);
 
-    if (isAudioItem(item)) {
+    if (isAudio) {
       const audioBadge = document.createElement('span');
       audioBadge.className = 'badge badge-audio';
       audioBadge.textContent = 'AUDIO';
       badges.push(audioBadge);
+
+      if (durationText) {
+        const durationBadge = document.createElement('span');
+        durationBadge.className = 'badge badge-duration';
+        durationBadge.textContent = durationText;
+        badges.push(durationBadge);
+      }
     }
 
     const sizeText = formatBytes(item.sizeBytes);
@@ -489,20 +813,15 @@ export async function initPopup(
     }
     nodes.badgesEl.replaceChildren(...badges);
 
-    nodes.urlEl.textContent = extractUrlLabel(item.url);
+    nodes.urlEl.textContent = extractUrlLabel(item.url, items);
     nodes.urlEl.title = item.url;
-
-    const job = jobsByItemId.get(item.id);
-    const isJobActive = Boolean(job && ACTIVE_JOB_STATUSES.has(job.status));
-    const inspection = inspectionsByItemId.get(item.id);
-    const isStream = item.kind === 'hls' || item.kind === 'dash';
 
     const detailChildren: HTMLElement[] = [];
 
     if (isStream && inspection && inspection.variants.length > 0) {
       const variantKey = buildVariantKey(inspection);
       let chosenId = selectedVariantByItemId.get(item.id);
-      if (!chosenId) {
+      if (!chosenId || !inspection.variants.some((v) => v.id === chosenId)) {
         chosenId =
           inspection.variants.find((v) => v.supported)?.id ??
           inspection.variants[0]?.id;
@@ -520,14 +839,19 @@ export async function initPopup(
           const option = document.createElement('option');
           option.value = variant.id;
           option.disabled = !variant.supported;
-          option.textContent = variant.supported
-            ? variant.label
-            : `${variant.label} (${variant.unsupportedReason ?? 'Unsupported'})`;
+          if (!variant.supported) {
+            option.textContent = `${variant.label} (${variant.unsupportedReason ?? 'Unsupported'})`;
+          } else if (variant.hasAudio === false) {
+            option.textContent = `${variant.label} (video only — no audio)`;
+          } else {
+            option.textContent = variant.label;
+          }
           select.appendChild(option);
         }
 
         select.addEventListener('change', () => {
           selectedVariantByItemId.set(item.id, select.value);
+          render();
         });
 
         nodes.variantSelect = select;
@@ -548,8 +872,16 @@ export async function initPopup(
       nodes.variantKey = undefined;
     }
 
+    const previewable = isPreviewableItem(item);
+    updateCardThumb(nodes, item, durationText, previewable);
+
+    const cipheredWarning = item.cipheredOnly
+      ? 'YouTube encrypted this stream (signatureCipher); pure-browser download without yt-dlp is unavailable for this video.'
+      : undefined;
+
     const warningMessage =
       inlineErrorsByItemId.get(item.id) ??
+      cipheredWarning ??
       (inspection ? getInspectionWarning(inspection) : undefined);
 
     if (warningMessage) {
@@ -557,6 +889,17 @@ export async function initPopup(
       warningEl.className = 'inline-warning';
       warningEl.textContent = warningMessage;
       detailChildren.push(warningEl);
+    }
+
+    const selectedVariant = getSelectedVariant(item);
+    const isVideoOnly =
+      !isAudio &&
+      (selectedVariant ? selectedVariant.hasAudio === false : inspection?.hasAudio === false);
+    if (isVideoOnly && !cipheredWarning) {
+      const videoOnlyEl = document.createElement('div');
+      videoOnlyEl.className = 'inline-warning inline-video-only';
+      videoOnlyEl.textContent = 'Video only — this stream has no audio track.';
+      detailChildren.push(videoOnlyEl);
     }
 
     if (job && isJobActive) {
@@ -595,7 +938,7 @@ export async function initPopup(
 
     const actions: HTMLButtonElement[] = [];
 
-    if (isStream && !inspection && !isJobActive) {
+    if (isStream && !inspection && !isJobActive && !(item.kind === 'youtube' && item.cipheredOnly)) {
       const inspectBtn = document.createElement('button');
       inspectBtn.type = 'button';
       inspectBtn.className = 'btn btn-secondary';
@@ -610,6 +953,9 @@ export async function initPopup(
       });
       actions.push(inspectBtn);
     }
+
+    const hasSupportedVariant = Boolean(inspection?.variants.some((v) => v.supported));
+    const blockedByCipher = Boolean(item.cipheredOnly && !hasSupportedVariant);
 
     if (isJobActive && job) {
       const cancelBtn = document.createElement('button');
@@ -629,6 +975,7 @@ export async function initPopup(
       downloadBtn.dataset.action = 'download';
       downloadBtn.disabled =
         startingItemIds.has(item.id) ||
+        blockedByCipher ||
         Boolean(inspection && isInspectionBlocked(inspection));
       downloadBtn.textContent = 'Download';
       downloadBtn.addEventListener('click', () => {
@@ -638,8 +985,8 @@ export async function initPopup(
       actions.push(downloadBtn);
     }
 
-    if (isPreviewableItem(item)) {
-      const isThisActive = activePreview?.itemId === item.id;
+    const isThisActive = activePreview?.itemId === item.id;
+    if (previewable || isThisActive) {
       const previewBtn = document.createElement('button');
       previewBtn.type = 'button';
       previewBtn.className = 'btn btn-secondary';
@@ -652,6 +999,7 @@ export async function initPopup(
           : 'Preview';
       previewBtn.addEventListener('click', () => {
         if (activePreview?.itemId === item.id) {
+          hoverSuppressedItemId = item.id;
           previewRequestSeq += 1;
           void closeActivePreview();
           return;
@@ -660,7 +1008,9 @@ export async function initPopup(
         void handleStartPreview(latest);
       });
       actions.push(previewBtn);
-    } else if (item.kind === 'dash') {
+    }
+
+    if (item.kind === 'dash' || item.kind === 'youtube') {
       const focusBtn = document.createElement('button');
       focusBtn.type = 'button';
       focusBtn.className = 'btn btn-secondary';
@@ -807,6 +1157,44 @@ export async function initPopup(
       }
     }
 
+    if (hoverPreviewItemId && !activeIds.has(hoverPreviewItemId)) {
+      clearHoverPreviewTimer();
+    }
+    if (hoverSuppressedItemId && !activeIds.has(hoverSuppressedItemId)) {
+      hoverSuppressedItemId = null;
+    }
+
+    for (const item of items) {
+      if (item.kind === 'youtube') {
+        if (item.youtubeVariants && item.youtubeVariants.length > 0) {
+          inspectionsByItemId.set(item.id, {
+            isLive: false,
+            isDrm: false,
+            ...(item.durationSeconds !== undefined
+              ? { durationSeconds: item.durationSeconds }
+              : {}),
+            hasAudio: item.youtubeVariants.some((v) => v.hasAudio !== false),
+            variants: item.youtubeVariants,
+          });
+          const existingSelected = selectedVariantByItemId.get(item.id);
+          const stillValid =
+            existingSelected &&
+            item.youtubeVariants.some((v) => v.id === existingSelected);
+          if (!stillValid) {
+            const defaultVariant =
+              item.youtubeVariants.find((v) => v.supported) ??
+              item.youtubeVariants[0];
+            if (defaultVariant) {
+              selectedVariantByItemId.set(item.id, defaultVariant.id);
+            }
+          }
+        } else {
+          inspectionsByItemId.delete(item.id);
+          selectedVariantByItemId.delete(item.id);
+        }
+      }
+    }
+
     jobsByItemId.clear();
     if (Array.isArray(response?.jobs)) {
       for (const job of response.jobs) {
@@ -929,6 +1317,12 @@ export async function initPopup(
         if (selected?.url) {
           return selected.url;
         }
+      }
+    }
+    if (item.kind === 'youtube') {
+      const variant = getSelectedVariant(item);
+      if (variant?.supported && variant.url && !variant.audioUrl) {
+        return variant.url;
       }
     }
     return item.url;
@@ -1157,6 +1551,8 @@ export async function initPopup(
     if (activeTabId === null) {
       return;
     }
+    clearHoverPreviewTimer();
+    hoverSuppressedItemId = null;
     previewRequestSeq += 1;
     void closeActivePreview({ skipRender: true });
     void chromeApi.runtime
@@ -1246,6 +1642,8 @@ export async function initPopup(
   return {
     destroy: () => {
       destroyed = true;
+      clearHoverPreviewTimer();
+      hoverSuppressedItemId = null;
       previewRequestSeq += 1;
       if (activePreview) {
         activePreview.player.destroy();
